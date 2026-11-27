@@ -1,0 +1,1310 @@
+use std::{collections::{BTreeMap, VecDeque}, path::PathBuf, sync::Arc};
+
+use futures_util::StreamExt;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::mpsc::{Receiver, Sender};
+
+use crate::context_pruner::{ContextPruner, DEFAULT_MIN_OUTPUT_CHARS, DEFAULT_RETAIN_TURNS};
+use crate::event::{AgentEvent, CostUpdate, UserCommand};
+use crate::llm::{ChatMessage, ChatRequest, LlmEvent, LlmProvider, Role, ToolCall, Usage};
+use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
+use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
+use crate::session::{Session, COMPACTED_SUMMARY_PREFIX};
+use crate::tools::{ToolOutcome, ToolRegistry};
+
+const COMPACTION_PROMPT: &str = "Summarize the conversation so far for a coding agent. \
+Preserve the user's goals, decisions, files and paths touched, commands run and their \
+outcomes, open TODOs, and constraints. Be concise but technical. Reply with only the summary.";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pricing {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    /// Cached input read price. Anthropic typically bills this at 0.1x input.
+    pub cache_read_per_million: f64,
+    /// Cache write price. Anthropic typically bills this at 1.25x input.
+    pub cache_write_per_million: f64,
+}
+
+impl Default for Pricing {
+    fn default() -> Self {
+        Self {
+            input_per_million: 0.0,
+            output_per_million: 0.0,
+            cache_read_per_million: 0.0,
+            cache_write_per_million: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub workspace: PathBuf,
+    /// Skip interactive approval for patch_file/exec.
+    pub auto_approve: bool,
+    pub max_steps: usize,
+    pub pricing: Pricing,
+    /// Raw tool output is kept for this many completed turns before aging out.
+    pub prune_after_turns: usize,
+    /// Outputs at or below this size are never pruned just for being old.
+    pub prune_min_chars: usize,
+    /// Approximate repo-map token budget; zero disables the map.
+    pub repo_map_tokens: usize,
+}
+
+impl AgentConfig {
+    pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            auto_approve: false,
+            max_steps: 12,
+            pricing: Pricing::default(),
+            prune_after_turns: DEFAULT_RETAIN_TURNS,
+            prune_min_chars: DEFAULT_MIN_OUTPUT_CHARS,
+            repo_map_tokens: DEFAULT_TOKEN_BUDGET,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("configuration: {0}")]
+    Config(String),
+    #[error("client event channel closed")]
+    EventClosed,
+    #[error("client command channel closed")]
+    CommandClosed,
+}
+
+/// UI-independent agent loop. It owns the provider and tool runtime and
+/// communicates with clients through the two MPSC channels passed to `run`.
+/// Optional append-only persistence is injected via `run_with_session`.
+pub struct Agent {
+    provider: Arc<dyn LlmProvider>,
+    tools: ToolRegistry,
+    config: AgentConfig,
+}
+
+impl Agent {
+    pub fn new(
+        provider: Arc<dyn LlmProvider>,
+        config: AgentConfig,
+    ) -> Result<Self, AgentError> {
+        let tools = ToolRegistry::new(&config.workspace).map_err(AgentError::Config)?;
+        Ok(Self {
+            provider,
+            tools,
+            config,
+        })
+    }
+
+    pub async fn run(
+        self,
+        commands: Receiver<UserCommand>,
+        events: Sender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        self.run_with_session(commands, events, None, Vec::new())
+            .await
+    }
+
+    /// Runs the agent with an optional append-only session transcript.
+    ///
+    /// `history` is already-persisted conversation state loaded by
+    /// [`Session::messages`]. It is seeded into the context but not appended
+    /// again, so `--resume` does not duplicate the transcript.
+    pub async fn run_with_session(
+        self,
+        mut commands: Receiver<UserCommand>,
+        events: Sender<AgentEvent>,
+        session: Option<Session>,
+        history: Vec<ChatMessage>,
+    ) -> Result<(), AgentError> {
+        let repo_map = RepoMap::build(&self.config.workspace, self.config.repo_map_tokens);
+        let system = ChatMessage::system(system_message_with_repo_map(
+            &self.config.workspace,
+            repo_map.text(),
+        ));
+        let mut messages = vec![system.clone()];
+        let mut session = session;
+        if history.is_empty() {
+            record_message(&mut session, &system);
+        } else {
+            for message in history {
+                if message.role != Role::System {
+                    messages.push(message);
+                }
+            }
+        }
+
+        let mut pruner = ContextPruner::new(
+            self.config.prune_after_turns,
+            self.config.prune_min_chars,
+        );
+        let mut session_usd = 0.0;
+        let mut queued = VecDeque::new();
+
+        while let Some(command) = match queued.pop_front() {
+            Some(command) => Some(command),
+            None => commands.recv().await,
+        } {
+            match command {
+                UserCommand::Prompt(text) => {
+                    let text = text.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    pruner.begin_turn();
+                    push_message(&mut messages, &mut session, ChatMessage::user(text));
+                    let outcome = self
+                        .run_turn(
+                            &mut messages,
+                            &mut commands,
+                            &events,
+                            &mut session_usd,
+                            &mut pruner,
+                            &mut session,
+                            &mut queued,
+                        )
+                        .await?;
+                    if outcome == TurnOutcome::Quit {
+                        break;
+                    }
+                }
+                UserCommand::Compact => {
+                    self.compact(
+                        &mut messages,
+                        &events,
+                        &mut session_usd,
+                        &mut pruner,
+                        &mut session,
+                        &mut commands,
+                        &mut queued,
+                    )
+                    .await?;
+                }
+                UserCommand::Approve { .. } => {
+                    emit(&events, AgentEvent::Error("no approval pending".into())).await?;
+                }
+                UserCommand::Cancel => {}
+                UserCommand::Quit => break,
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_turn(
+        &self,
+        messages: &mut Vec<ChatMessage>,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        session_usd: &mut f64,
+        pruner: &mut ContextPruner,
+        session: &mut Option<Session>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<TurnOutcome, AgentError> {
+        for _ in 0..self.config.max_steps {
+            pruner.prune(messages);
+            let request = ChatRequest {
+                messages: messages.clone(),
+                tools: self.tools.specs(),
+            };
+            let mut stream = loop {
+                tokio::select! {
+                    biased;
+                    result = self.provider.stream_chat(request.clone()) => {
+                        break match result {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                emit(events, AgentEvent::Error(format!("LLM: {error}"))).await?;
+                                emit(events, AgentEvent::TurnDone).await?;
+                                return Ok(TurnOutcome::Continue);
+                            }
+                        };
+                    }
+                    command = commands.recv() => {
+                        match command {
+                            Some(UserCommand::Cancel) => {
+                                emit(events, AgentEvent::TurnDone).await?;
+                                return Ok(TurnOutcome::Continue);
+                            }
+                            Some(UserCommand::Quit) => return Ok(TurnOutcome::Quit),
+                            Some(other) => queued.push_back(other),
+                            None => return Err(AgentError::CommandClosed),
+                        }
+                    }
+                }
+            };
+
+            let mut text = String::new();
+            let mut partial_calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
+            let mut usage: Option<Usage> = None;
+            let mut stream_error = None;
+
+            let mut cancelled = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    command = commands.recv() => {
+                        match command {
+                            Some(UserCommand::Cancel) => {
+                                cancelled = true;
+                                break;
+                            }
+                            Some(UserCommand::Quit) => return Ok(TurnOutcome::Quit),
+                            Some(other) => queued.push_back(other),
+                            None => return Err(AgentError::CommandClosed),
+                        }
+                    }
+                    item = stream.next() => {
+                        let Some(item) = item else {
+                            break;
+                        };
+                        match item {
+                            Ok(LlmEvent::Delta(delta)) => {
+                                if !delta.is_empty() {
+                                    text.push_str(&delta);
+                                    emit(events, AgentEvent::TokenStream(delta)).await?;
+                                }
+                            }
+                            Ok(LlmEvent::Thinking(delta)) => {
+                                if !delta.is_empty() {
+                                    emit(events, AgentEvent::Thinking(delta)).await?;
+                                }
+                            }
+                            Ok(LlmEvent::ToolCallDelta {
+                                index,
+                                id,
+                                name,
+                                arguments,
+                            }) => {
+                                let call = partial_calls.entry(index).or_default();
+                                if let Some(id) = id {
+                                    call.id.push_str(&id);
+                                }
+                                if let Some(name) = name {
+                                    call.name.push_str(&name);
+                                }
+                                if let Some(arguments) = arguments {
+                                    call.arguments.push_str(&arguments);
+                                }
+                            }
+                            Ok(LlmEvent::Usage(value)) => {
+                                usage = Some(match usage {
+                                    Some(existing) => existing.merge(value),
+                                    None => value,
+                                });
+                            }
+                            Ok(LlmEvent::Done) => break,
+                            Err(error) => {
+                                stream_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(usage) = usage {
+                let update = cost_update(usage, self.config.pricing, session_usd);
+                emit(events, AgentEvent::CostUpdate(update)).await?;
+            }
+
+            if cancelled {
+                if !text.is_empty() {
+                    push_message(
+                        messages,
+                        session,
+                        ChatMessage::assistant(text, Vec::new()),
+                    );
+                }
+                emit(events, AgentEvent::TurnDone).await?;
+                return Ok(TurnOutcome::Continue);
+            }
+
+            if let Some(error) = stream_error {
+                emit(events, AgentEvent::Error(format!("LLM stream: {error}"))).await?;
+                emit(events, AgentEvent::TurnDone).await?;
+                return Ok(TurnOutcome::Continue);
+            }
+
+            let calls = match assemble_calls(partial_calls) {
+                Ok(calls) => calls,
+                Err(error) => {
+                    emit(events, AgentEvent::Error(error)).await?;
+                    emit(events, AgentEvent::TurnDone).await?;
+                    return Ok(TurnOutcome::Continue);
+                }
+            };
+
+            if calls.is_empty() {
+                if text.is_empty() {
+                    emit(events, AgentEvent::Error("empty model response".into())).await?;
+                } else {
+                    push_message(
+                        messages,
+                        session,
+                        ChatMessage::assistant(text, Vec::new()),
+                    );
+                }
+                emit(events, AgentEvent::TurnDone).await?;
+                return Ok(TurnOutcome::Continue);
+            }
+
+            push_message(
+                messages,
+                session,
+                ChatMessage::assistant(text, calls.clone()),
+            );
+            for call in calls {
+                let arguments = match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        emit(
+                            events,
+                            AgentEvent::ToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: Value::Null,
+                            },
+                        )
+                        .await?;
+                        let output = format!("invalid JSON arguments: {error}");
+                        emit(
+                            events,
+                            AgentEvent::ToolResult {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                output: output.clone(),
+                                is_error: true,
+                            },
+                        )
+                        .await?;
+                        pruner.record(&call, &Value::Null, &output, true);
+                        push_message(messages, session, ChatMessage::tool(call.id, output));
+                        continue;
+                    }
+                };
+
+                emit(
+                    events,
+                    AgentEvent::ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: arguments.clone(),
+                    },
+                )
+                .await?;
+
+                let execution = if needs_approval(&call.name) {
+                    match self
+                        .request_approval(&call, &arguments, commands, events)
+                        .await?
+                    {
+                        Approval::Allow => {
+                            execute_with_cancel(&self.tools, &call, commands, queued).await?
+                        }
+                        Approval::Deny => ToolExecution::Done(ToolOutcome {
+                            output: "denied by user".into(),
+                            is_error: true,
+                        }),
+                        Approval::Cancel => ToolExecution::Cancelled,
+                        Approval::Quit => return Ok(TurnOutcome::Quit),
+                    }
+                } else {
+                    execute_with_cancel(&self.tools, &call, commands, queued).await?
+                };
+                let cancelled = matches!(execution, ToolExecution::Cancelled);
+                let outcome = match execution {
+                    ToolExecution::Done(outcome) => outcome,
+                    ToolExecution::Cancelled => ToolOutcome {
+                        output: "cancelled by user".into(),
+                        is_error: true,
+                    },
+                    ToolExecution::Quit => return Ok(TurnOutcome::Quit),
+                };
+
+                emit(
+                    events,
+                    AgentEvent::ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: outcome.output.clone(),
+                        is_error: outcome.is_error,
+                    },
+                )
+                .await?;
+                pruner.record(&call, &arguments, &outcome.output, outcome.is_error);
+                push_message(
+                    messages,
+                    session,
+                    ChatMessage::tool(call.id, outcome.output),
+                );
+                if cancelled {
+                    emit(events, AgentEvent::TurnDone).await?;
+                    return Ok(TurnOutcome::Continue);
+                }
+            }
+        }
+
+        emit(
+            events,
+            AgentEvent::Error(format!(
+                "tool step limit reached ({})",
+                self.config.max_steps
+            )),
+        )
+        .await?;
+        emit(events, AgentEvent::TurnDone).await?;
+        Ok(TurnOutcome::Continue)
+    }
+
+    /// Replaces the conversation with a model-written technical summary while
+    /// preserving the system message (and therefore the repo map).
+    async fn compact(
+        &self,
+        messages: &mut Vec<ChatMessage>,
+        events: &Sender<AgentEvent>,
+        session_usd: &mut f64,
+        pruner: &mut ContextPruner,
+        session: &mut Option<Session>,
+        commands: &mut Receiver<UserCommand>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<(), AgentError> {
+        let removed = messages
+            .iter()
+            .filter(|message| message.role != Role::System)
+            .count();
+        if removed == 0 {
+            emit(
+                events,
+                AgentEvent::Compacted {
+                    summary: String::new(),
+                    removed: 0,
+                },
+            )
+            .await?;
+            emit(events, AgentEvent::TurnDone).await?;
+            return Ok(());
+        }
+
+        let system = messages
+            .iter()
+            .find(|message| message.role == Role::System)
+            .cloned()
+            .unwrap_or_else(|| ChatMessage::system(SYSTEM_PROMPT));
+        // Flatten the transcript instead of replaying tool-call protocol
+        // messages: providers validate tool history differently, and a plain
+        // summary request must work even when the tool list is empty.
+        let transcript = compaction_transcript(messages);
+        let request_messages = vec![
+            system.clone(),
+            ChatMessage::user(format!(
+                "Conversation transcript:\n{transcript}\n\n{COMPACTION_PROMPT}"
+            )),
+        ];
+        let request = ChatRequest {
+            messages: request_messages,
+            tools: Vec::new(),
+        };
+        let mut stream = loop {
+            tokio::select! {
+                biased;
+                result = self.provider.stream_chat(request.clone()) => {
+                    break match result {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            emit(events, AgentEvent::Error(format!("compact: {error}"))).await?;
+                            emit(events, AgentEvent::TurnDone).await?;
+                            return Ok(());
+                        }
+                    };
+                }
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => {
+                            emit(events, AgentEvent::TurnDone).await?;
+                            return Ok(());
+                        }
+                        Some(UserCommand::Quit) => {
+                            queued.push_back(UserCommand::Quit);
+                            return Ok(());
+                        }
+                        Some(other) => queued.push_back(other),
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+            }
+        };
+
+        let mut summary = String::new();
+        let mut usage = Usage::default();
+        let mut stream_error = None;
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => {
+                            cancelled = true;
+                            break;
+                        }
+                        Some(UserCommand::Quit) => {
+                            queued.push_back(UserCommand::Quit);
+                            return Ok(());
+                        }
+                        Some(other) => queued.push_back(other),
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+                item = stream.next() => {
+                    let Some(item) = item else {
+                        break;
+                    };
+                    match item {
+                        Ok(LlmEvent::Delta(delta)) => summary.push_str(&delta),
+                        Ok(LlmEvent::Thinking(_)) => {}
+                        Ok(LlmEvent::Usage(value)) => usage = usage.merge(value),
+                        Ok(LlmEvent::Done) => break,
+                        Ok(LlmEvent::ToolCallDelta { .. }) => {}
+                        Err(error) => {
+                            stream_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if cancelled {
+            if !usage.is_zero() {
+                let update = cost_update(usage, self.config.pricing, session_usd);
+                emit(events, AgentEvent::CostUpdate(update)).await?;
+            }
+            emit(events, AgentEvent::TurnDone).await?;
+            return Ok(());
+        }
+        if let Some(error) = stream_error {
+            emit(events, AgentEvent::Error(format!("compact stream: {error}"))).await?;
+            emit(events, AgentEvent::TurnDone).await?;
+            return Ok(());
+        }
+        if !usage.is_zero() {
+            let update = cost_update(usage, self.config.pricing, session_usd);
+            emit(events, AgentEvent::CostUpdate(update)).await?;
+        }
+
+        let summary = summary.trim();
+        if summary.is_empty() {
+            emit(
+                events,
+                AgentEvent::Error("compact produced no summary".into()),
+            )
+            .await?;
+            emit(events, AgentEvent::TurnDone).await?;
+            return Ok(());
+        }
+
+        messages.clear();
+        messages.push(system);
+        messages.push(ChatMessage::user(format!(
+            "{COMPACTED_SUMMARY_PREFIX}{summary}"
+        )));
+        if let Some(session) = session.as_ref() {
+            let _ = session.append_compaction(summary, removed);
+        }
+        pruner.reset();
+        emit(
+            events,
+            AgentEvent::Compacted {
+                summary: summary.to_string(),
+                removed,
+            },
+        )
+        .await?;
+        emit(events, AgentEvent::TurnDone).await?;
+        Ok(())
+    }
+
+    async fn request_approval(
+        &self,
+        call: &ToolCall,
+        arguments: &Value,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+    ) -> Result<Approval, AgentError> {
+        if self.config.auto_approve {
+            return Ok(Approval::Allow);
+        }
+        emit(
+            events,
+            AgentEvent::ApprovalRequired {
+                id: call.id.clone(),
+                tool: call.name.clone(),
+                arguments: arguments.clone(),
+            },
+        )
+        .await?;
+
+        loop {
+            match commands.recv().await {
+                Some(UserCommand::Approve { id, allowed }) if id == call.id => {
+                    return Ok(if allowed {
+                        Approval::Allow
+                    } else {
+                        Approval::Deny
+                    });
+                }
+                Some(UserCommand::Approve { .. }) => {
+                    emit(events, AgentEvent::Error("approval id mismatch".into())).await?;
+                }
+                Some(UserCommand::Prompt(_)) | Some(UserCommand::Compact) => {
+                    emit(
+                        events,
+                        AgentEvent::Error("approval pending; answer y/n".into()),
+                    )
+                    .await?;
+                }
+                Some(UserCommand::Quit) => return Ok(Approval::Quit),
+                Some(UserCommand::Cancel) => return Ok(Approval::Cancel),
+                None => return Err(AgentError::CommandClosed),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn assemble_calls(partials: BTreeMap<usize, PartialCall>) -> Result<Vec<ToolCall>, String> {
+    partials
+        .into_iter()
+        .map(|(index, partial)| {
+            if partial.name.is_empty() {
+                return Err(format!("tool call {index} has no name"));
+            }
+            Ok(ToolCall {
+                id: if partial.id.is_empty() {
+                    format!("call_{index}")
+                } else {
+                    partial.id
+                },
+                name: partial.name,
+                arguments: if partial.arguments.is_empty() {
+                    "{}".into()
+                } else {
+                    partial.arguments
+                },
+            })
+        })
+        .collect()
+}
+
+fn compaction_transcript(messages: &[ChatMessage]) -> String {
+    let mut transcript = String::new();
+    for message in messages {
+        match message.role {
+            Role::System => {}
+            Role::User => {
+                transcript.push_str("User:\n");
+                transcript.push_str(message.content.as_deref().unwrap_or_default());
+                transcript.push_str("\n\n");
+            }
+            Role::Assistant => {
+                if let Some(text) = &message.content {
+                    if !text.is_empty() {
+                        transcript.push_str("Assistant:\n");
+                        transcript.push_str(text);
+                        transcript.push_str("\n\n");
+                    }
+                }
+                for call in &message.tool_calls {
+                    transcript.push_str(&format!(
+                        "Assistant tool call {} {}({})\n",
+                        call.id, call.name, call.arguments
+                    ));
+                }
+                if !message.tool_calls.is_empty() {
+                    transcript.push('\n');
+                }
+            }
+            Role::Tool => {
+                transcript.push_str(&format!(
+                    "Tool result {}:\n{}\n\n",
+                    message.tool_call_id.as_deref().unwrap_or("?"),
+                    message.content.as_deref().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    transcript
+}
+
+fn record_message(session: &mut Option<Session>, message: &ChatMessage) {
+    if let Some(session) = session.as_ref() {
+        // Session persistence is best-effort: a read-only workspace must not
+        // stop the agent loop.
+        let _ = session.append_message(message);
+    }
+}
+
+fn push_message(
+    messages: &mut Vec<ChatMessage>,
+    session: &mut Option<Session>,
+    message: ChatMessage,
+) {
+    record_message(session, &message);
+    messages.push(message);
+}
+
+fn cost_update(usage: Usage, pricing: Pricing, session_usd: &mut f64) -> CostUpdate {
+    let request_usd = (usage.input_tokens as f64 * pricing.input_per_million
+        + usage.cache_read_input_tokens as f64 * pricing.cache_read_per_million
+        + usage.cache_creation_input_tokens as f64 * pricing.cache_write_per_million
+        + usage.output_tokens as f64 * pricing.output_per_million)
+        / 1_000_000.0;
+    *session_usd += request_usd;
+    CostUpdate {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_input_tokens: usage.cache_read_input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
+        request_usd,
+        session_usd: *session_usd,
+    }
+}
+
+fn needs_approval(tool: &str) -> bool {
+    matches!(tool, "patch_file" | "exec")
+}
+
+async fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> Result<(), AgentError> {
+    events.send(event).await.map_err(|_| AgentError::EventClosed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOutcome {
+    Continue,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    Allow,
+    Deny,
+    Cancel,
+    Quit,
+}
+
+#[derive(Debug)]
+enum ToolExecution {
+    Done(ToolOutcome),
+    Cancelled,
+    Quit,
+}
+
+async fn execute_with_cancel(
+    tools: &ToolRegistry,
+    call: &ToolCall,
+    commands: &mut Receiver<UserCommand>,
+    queued: &mut VecDeque<UserCommand>,
+) -> Result<ToolExecution, AgentError> {
+    if call.name != "exec" {
+        return Ok(ToolExecution::Done(tools.execute(call).await));
+    }
+    loop {
+        tokio::select! {
+            biased;
+            outcome = tools.execute(call) => return Ok(ToolExecution::Done(outcome)),
+            command = commands.recv() => {
+                match command {
+                    Some(UserCommand::Cancel) => return Ok(ToolExecution::Cancelled),
+                    Some(UserCommand::Quit) => return Ok(ToolExecution::Quit),
+                    Some(other) => queued.push_back(other),
+                    None => return Err(AgentError::CommandClosed),
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Mutex,
+        },
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use futures_util::stream;
+    use tokio::{
+        sync::mpsc,
+        time::{sleep, timeout, Duration},
+    };
+
+    use super::*;
+    use crate::llm::{LlmError, LlmFuture, LlmStream, Role};
+    use crate::session::SessionManager;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "pithgrid-agent-test-{}-{stamp}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct TestProvider {
+        tool: &'static str,
+        arguments: &'static str,
+    }
+
+    impl LlmProvider for TestProvider {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        fn model(&self) -> &str {
+            "test"
+        }
+
+        fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a> {
+            let finished = request
+                .messages
+                .last()
+                .map(|message| message.role == Role::Tool)
+                .unwrap_or(false);
+            let events = if finished {
+                vec![
+                    LlmEvent::Delta("done".into()),
+                    LlmEvent::Usage(Usage {
+                        input_tokens: 12,
+                        output_tokens: 2,
+                        ..Usage::default()
+                    }),
+                    LlmEvent::Done,
+                ]
+            } else {
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_1".into()),
+                        name: Some(self.tool.into()),
+                        arguments: Some(self.arguments.into()),
+                    },
+                    LlmEvent::Usage(Usage {
+                        input_tokens: 10,
+                        output_tokens: 1,
+                        ..Usage::default()
+                    }),
+                    LlmEvent::Done,
+                ]
+            };
+
+            Box::pin(async move {
+                let output: LlmStream =
+                    Box::pin(stream::iter(events.into_iter().map(Ok::<_, LlmError>)));
+                Ok(output)
+            })
+        }
+    }
+
+    fn spawn_agent(
+        provider: TestProvider,
+        dir: &TestDir,
+        auto_approve: bool,
+    ) -> (
+        mpsc::Sender<UserCommand>,
+        mpsc::Receiver<AgentEvent>,
+        tokio::task::JoinHandle<Result<(), AgentError>>,
+    ) {
+        let mut config = AgentConfig::new(dir.path());
+        config.auto_approve = auto_approve;
+        let agent = Agent::new(Arc::new(provider), config).unwrap();
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, events) = mpsc::channel(32);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+        (commands, events, task)
+    }
+
+    async fn next_event(events: &mut mpsc::Receiver<AgentEvent>) -> AgentEvent {
+        timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("agent timed out")
+            .expect("agent event channel closed")
+    }
+
+    async fn until_done(events: &mut mpsc::Receiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut seen = Vec::new();
+        loop {
+            let event = next_event(events).await;
+            let done = matches!(&event, AgentEvent::TurnDone);
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+        seen
+    }
+
+    fn has_tool_result(events: &[AgentEvent], expected: &str, is_error: bool) -> bool {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                AgentEvent::ToolResult {
+                    output,
+                    is_error: actual,
+                    ..
+                } if output == expected && *actual == is_error
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn read_tool_runs_without_approval() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "read_lines",
+                arguments: r#"{"path":"a.txt","start":2,"end":2}"#,
+            },
+            &dir,
+            false,
+        );
+
+        commands
+            .send(UserCommand::Prompt("read the second line".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(has_tool_result(&seen, "two", false));
+        assert!(seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TokenStream(text) if text == "done")));
+        assert!(!seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. })));
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn patch_waits_for_approval_and_applies() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "patch_file",
+                arguments: r#"{"path":"a.txt","search":"x","replace":"y"}"#,
+            },
+            &dir,
+            false,
+        );
+
+        commands
+            .send(UserCommand::Prompt("patch it".into()))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let approval_id = loop {
+            let event = next_event(&mut events).await;
+            match &event {
+                AgentEvent::ApprovalRequired { id, tool, .. } => {
+                    assert_eq!(tool, "patch_file");
+                    let id = id.clone();
+                    seen.push(event);
+                    break id;
+                }
+                AgentEvent::TurnDone => panic!("turn ended before approval"),
+                _ => seen.push(event),
+            }
+        };
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
+
+        commands
+            .send(UserCommand::Approve {
+                id: approval_id,
+                allowed: true,
+            })
+            .await
+            .unwrap();
+        seen.extend(until_done(&mut events).await);
+
+        assert!(has_tool_result(&seen, "ok", false));
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "y");
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn denied_patch_is_not_applied() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "patch_file",
+                arguments: r#"{"path":"a.txt","search":"x","replace":"y"}"#,
+            },
+            &dir,
+            false,
+        );
+
+        commands
+            .send(UserCommand::Prompt("patch it".into()))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        loop {
+            let event = next_event(&mut events).await;
+            match &event {
+                AgentEvent::ApprovalRequired { id, .. } => {
+                    let id = id.clone();
+                    seen.push(event);
+                    commands
+                        .send(UserCommand::Approve {
+                            id,
+                            allowed: false,
+                        })
+                        .await
+                        .unwrap();
+                    break;
+                }
+                AgentEvent::TurnDone => panic!("turn ended before approval"),
+                _ => seen.push(event),
+            }
+        }
+        seen.extend(until_done(&mut events).await);
+
+        assert!(has_tool_result(&seen, "denied by user", true));
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_approve_skips_prompt() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "patch_file",
+                arguments: r#"{"path":"a.txt","search":"x","replace":"y"}"#,
+            },
+            &dir,
+            true,
+        );
+
+        commands
+            .send(UserCommand::Prompt("patch it".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(has_tool_result(&seen, "ok", false));
+        assert!(!seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. })));
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "y");
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    struct PendingProvider;
+
+    impl LlmProvider for PendingProvider {
+        fn name(&self) -> &str {
+            "pending"
+        }
+
+        fn model(&self) -> &str {
+            "pending"
+        }
+
+        fn stream_chat<'a>(&'a self, _request: ChatRequest) -> LlmFuture<'a> {
+            Box::pin(async {
+                let output: LlmStream = Box::pin(stream::pending::<Result<LlmEvent, LlmError>>());
+                Ok(output)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_pending_model_stream() {
+        let dir = TestDir::new();
+        let agent = Agent::new(Arc::new(PendingProvider), AgentConfig::new(dir.path())).unwrap();
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = mpsc::channel(32);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+
+        commands
+            .send(UserCommand::Prompt("hello".into()))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(20)).await;
+        commands.send(UserCommand::Cancel).await.unwrap();
+
+        assert!(matches!(next_event(&mut events).await, AgentEvent::TurnDone));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    struct SummaryProvider {
+        requests: Arc<Mutex<Vec<ChatRequest>>>,
+    }
+
+    impl LlmProvider for SummaryProvider {
+        fn name(&self) -> &str {
+            "summary-test"
+        }
+
+        fn model(&self) -> &str {
+            "summary-test"
+        }
+
+        fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a> {
+            self.requests.lock().unwrap().push(request.clone());
+            let last = request
+                .messages
+                .last()
+                .and_then(|message| message.content.clone())
+                .unwrap_or_default();
+            let text = if last.contains("Summarize the conversation") {
+                "summary: did work".to_string()
+            } else {
+                format!("reply: {last}")
+            };
+            Box::pin(async move {
+                let events = vec![
+                    LlmEvent::Delta(text),
+                    LlmEvent::Usage(Usage {
+                        input_tokens: 5,
+                        output_tokens: 3,
+                        ..Usage::default()
+                    }),
+                    LlmEvent::Done,
+                ];
+                let output: LlmStream =
+                    Box::pin(stream::iter(events.into_iter().map(Ok::<_, LlmError>)));
+                Ok(output)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_resets_context_but_keeps_system_and_session_replay() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(dir.path());
+        let session = manager.create().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = SummaryProvider {
+            requests: requests.clone(),
+        };
+
+        let config = AgentConfig::new(dir.path());
+        let agent = Agent::new(Arc::new(provider), config).unwrap();
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = mpsc::channel(32);
+        let task = tokio::spawn(agent.run_with_session(
+            command_rx,
+            event_tx,
+            Some(session),
+            Vec::new(),
+        ));
+
+        commands
+            .send(UserCommand::Prompt("hello".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+        assert!(seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TokenStream(text) if text == "reply: hello")));
+
+        commands.send(UserCommand::Compact).await.unwrap();
+        let (summary, removed) = loop {
+            match next_event(&mut events).await {
+                AgentEvent::Compacted { summary, removed } => break (summary, removed),
+                AgentEvent::TurnDone => panic!("compact ended before Compacted"),
+                _ => {}
+            }
+        };
+        assert_eq!(summary, "summary: did work");
+        assert_eq!(removed, 2);
+        assert!(matches!(next_event(&mut events).await, AgentEvent::TurnDone));
+
+        commands
+            .send(UserCommand::Prompt("again".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+        assert!(seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TokenStream(text) if text == "reply: again")));
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let requests = requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!(last.messages.len(), 3);
+        assert_eq!(last.messages[0].role, Role::System);
+        assert!(last.messages[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("summary: did work"));
+        assert_eq!(last.messages[2].content.as_deref(), Some("again"));
+        assert!(!last
+            .messages
+            .iter()
+            .any(|message| message.content.as_deref() == Some("hello")));
+        drop(requests);
+
+        let reloaded = manager.latest().unwrap().unwrap();
+        let messages = reloaded.messages().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("summary: did work"));
+        assert_eq!(messages[1].content.as_deref(), Some("again"));
+    }
+}

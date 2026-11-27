@@ -1,0 +1,31 @@
+//! UI-independent PithGrid agent core.
+//!
+//! The core talks to clients only through `AgentEvent` / `UserCommand`
+//! values over Tokio MPSC channels.
+
+pub mod agent;
+pub mod context_pruner;
+pub mod event;
+pub mod llm;
+pub mod prompt;
+pub mod providers;
+pub mod repo_map;
+pub mod session;
+pub mod tools;
+
+pub use agent::{Agent, AgentConfig, AgentError, Pricing};
+pub use context_pruner::ContextPruner;
+pub use event::{AgentEvent, CostUpdate, UserCommand};
+pub use llm::{
+    ChatMessage, ChatRequest, LlmError, LlmEvent, LlmProvider, LlmStream, Role, ToolCall,
+    ToolSpec, ThinkingEffort, Usage,
+};
+pub use llm::mock::MockProvider;
+pub use prompt::SYSTEM_PROMPT;
+pub use providers::{
+    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, OpenAiConfig,
+    OpenAiProvider, ProviderKind,
+};
+pub use repo_map::RepoMap;
+pub use session::{Session, SessionManager, SessionRecord, COMPACTED_SUMMARY_PREFIX};
+pub use tools::{ToolOutcome, ToolRegistry};

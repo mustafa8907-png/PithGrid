@@ -1,0 +1,88 @@
+# PithGrid
+
+A small, UI-independent coding-agent core in Rust. The core owns the model loop and tools; the CLI is only a stdin/stdout adapter over Tokio MPSC channels.
+
+## Layout
+
+```text
+crates/core/     pithgrid-core: agent loop, LLM providers, tools, event protocol
+crates/cli/      pithgrid-cli: thin interactive client (binary: pithgrid)
+```
+
+`pithgrid-core` has no CLI/TUI dependency. Its public boundary is:
+
+- `UserCommand::{Prompt, Compact, Approve, Quit}` into the agent.
+- `AgentEvent::{TokenStream, ToolCall, ToolResult, CostUpdate, ApprovalRequired, Compacted, Error, TurnDone}` out of the agent.
+
+The four required event kinds are present; the extra lifecycle events make a minimal client usable without exposing internals.
+
+## Tools
+
+Only three tools are registered, with deliberately compressed schemas:
+
+- `read_lines(path, start, end)` reads a 1-based inclusive range (max 400 lines).
+- `patch_file(path, search, replace)` replaces exactly one unique exact match.
+- `exec(cmd)` runs in the workspace with a 30 s timeout and capped output.
+
+Paths are canonicalized and confined to the workspace. `patch_file` and `exec` emit `ApprovalRequired` unless auto-approval is enabled. `read_lines` is read-only and does not ask.
+
+## Token engines
+
+`RepoMap` builds a deterministic, dependency-free symbol index at session start and injects it into the system context (default budget: 1000 approximate tokens). It extracts public declarations and `impl` headers for Rust plus simple public symbols for Python, JS/TS and Go, with 1-based line numbers. Unreadable files, `target`, hidden directories and huge files are skipped. `PITHGRID_REPO_MAP_TOKENS=0` disables it.
+
+`ContextPruner` tracks tool results by call id and turn. Old large outputs and older duplicate reads of the same path are replaced in place with breadcrumbs such as `[Pruned: read_lines src/main.rs:1-300]`. It never removes messages: the system prompt and first user message stay unchanged (prompt-cache friendly), and tool-call/result pairing stays valid. Defaults: outputs become eligible after 2 later turns and only if larger than 256 characters. Duplicate reads are compacted immediately, keeping the newest result.
+
+## Providers
+
+`LlmProvider` is object-safe and stream-based. Native adapters live in `crates/core/src/providers/`:
+
+- `openai.rs` — OpenAI-compatible `/chat/completions` SSE. Supports `prompt_cache_key` via `OPENAI_PROMPT_CACHE_KEY` (or `PITHGRID_PROMPT_CACHE_KEY`).
+- `anthropic.rs` — Anthropic Messages API SSE. Automatically adds `cache_control: {"type":"ephemeral"}` to the system block and the last tool definition, and reports `cache_read_input_tokens` / `cache_creation_input_tokens` for cost accounting.
+- `gemini.rs` — Google Gemini `streamGenerateContent?alt=sse`, including function calls, function responses and cached-token usage.
+- `MockProvider` runs offline.
+
+`PITHGRID_PROVIDER=openai|anthropic|gemini|mock` selects the adapter; the default is `openai`. Each adapter reads its own base URL, key, model and token-limit variables, so switching providers does not change the agent loop.
+
+## Sessions and compaction
+
+Every session is appended line by line to `.pithgrid/sessions/<id>.jsonl` as JSON records. `pithgrid --resume` loads the newest transcript, filters the old system message, and rebuilds the system prompt plus repo map for the current workspace.
+
+`/compact` (or `UserCommand::Compact`) asks the model for a concise technical summary of the whole transcript, replaces the conversation with that summary, and keeps the system message/repo map intact. A `compact` record is appended to the session, so replay applies the same reset. Token usage and cache costs for the summary request are reported through the normal `CostUpdate` event.
+
+## Run
+
+```sh
+cargo run -p pithgrid-cli -- --mock
+```
+
+Against an OpenAI-compatible endpoint:
+
+```sh
+PITHGRID_PROVIDER=openai OPENAI_API_KEY=... OPENAI_BASE_URL=https://api.openai.com/v1 \
+  OPENAI_MODEL=gpt-4o-mini cargo run -p pithgrid-cli
+```
+
+Against Anthropic or Gemini:
+
+```sh
+PITHGRID_PROVIDER=anthropic ANTHROPIC_API_KEY=... ANTHROPIC_MODEL=claude-sonnet-4-20250514 \
+  cargo run -p pithgrid-cli
+
+PITHGRID_PROVIDER=gemini GEMINI_API_KEY=... GEMINI_MODEL=gemini-2.5-flash \
+  cargo run -p pithgrid-cli
+```
+
+On PowerShell, set the same names with `$env:NAME='value'`. `OPENAI_API_KEY` is optional for local endpoints; `OPENAI_BASE_URL` defaults to OpenAI. `--yes`/`-y` auto-approves write and exec tools. `--resume` continues the newest session; `--no-session` disables transcript recording.
+
+Other environment variables:
+
+- `OPENAI_MAX_TOKENS`, `ANTHROPIC_MAX_TOKENS`, `GEMINI_MAX_TOKENS` set request output limits.
+- `PITHGRID_INCLUDE_USAGE=0` disables OpenAI's `stream_options.include_usage` for compatible servers that reject it.
+- `PITHGRID_MAX_STEPS` caps model/tool iterations per user turn (default 12).
+- `PITHGRID_INPUT_PRICE`, `PITHGRID_OUTPUT_PRICE`, `PITHGRID_CACHE_READ_PRICE` and `PITHGRID_CACHE_WRITE_PRICE` are USD per 1M tokens, used for cost events (default 0; cache prices default to 0.1x/1.25x input when unset).
+- `PITHGRID_PRUNE_AFTER_TURNS` (default 2), `PITHGRID_PRUNE_MIN_CHARS` (default 256).
+- `PITHGRID_REPO_MAP_TOKENS` is the approximate repo-map budget; `0` disables the map (default 1000).
+
+CLI commands: `/help`, `/compact`, `/quit`; approval answers: `y`/`yes` or `n`/`no` (`e`/`evet`, `h`/`hayır` also work).
+
+Tests: `cargo test --workspace`.

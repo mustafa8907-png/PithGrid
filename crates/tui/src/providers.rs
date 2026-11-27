@@ -1,0 +1,318 @@
+use std::{env, sync::Arc, time::Duration};
+
+use pithgrid_core::{
+    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, OpenAiConfig,
+    OpenAiProvider, ThinkingEffort,
+};
+use reqwest::Client;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    Claude,
+    ChatGpt,
+    Gemini,
+    OpenAiCompat,
+}
+
+impl ProviderKind {
+    pub const ALL: [Self; 4] = [
+        Self::Claude,
+        Self::ChatGpt,
+        Self::Gemini,
+        Self::OpenAiCompat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::ChatGpt => "ChatGPT",
+            Self::Gemini => "Gemini",
+            Self::OpenAiCompat => "OpenAI uyumlu",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Claude => "https://api.anthropic.com",
+            Self::ChatGpt => "https://api.openai.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com",
+            Self::OpenAiCompat => "http://localhost:11434/v1",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Claude => "claude-sonnet-4-20250514",
+            Self::ChatGpt => "gpt-4o-mini",
+            Self::Gemini => "gemini-2.5-flash",
+            Self::OpenAiCompat => "local-model",
+        }
+    }
+
+    pub fn needs_base_url(self) -> bool {
+        matches!(self, Self::OpenAiCompat)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub kind: ProviderKind,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub thinking_effort: Option<ThinkingEffort>,
+}
+
+impl Connection {
+    pub fn from_env() -> Option<Self> {
+        let requested = env::var("PITHGRID_PROVIDER").unwrap_or_else(|_| "openai".into());
+        let kind = match requested.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "claude" => ProviderKind::Claude,
+            "gemini" | "google" => ProviderKind::Gemini,
+            "openai" | "openai-compatible" | "compatible" => ProviderKind::ChatGpt,
+            _ => return None,
+        };
+        let (key_var, base_var, model_var, fallback_key) = match kind {
+            ProviderKind::Claude => (
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_MODEL",
+                None,
+            ),
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => (
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_MODEL",
+                None,
+            ),
+            ProviderKind::Gemini => (
+                "GEMINI_API_KEY",
+                "GEMINI_BASE_URL",
+                "GEMINI_MODEL",
+                Some("GOOGLE_API_KEY"),
+            ),
+        };
+        let api_key = env::var(key_var)
+            .ok()
+            .or_else(|| fallback_key.and_then(|name| env::var(name).ok()))
+            .unwrap_or_default();
+        let base_url = env::var(base_var)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| kind.default_base_url().to_string());
+        let model = env::var(model_var)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| kind.default_model().to_string());
+        let thinking_effort = env::var("PITHGRID_THINKING_EFFORT")
+            .ok()
+            .and_then(|value| ThinkingEffort::from_config(&value).ok().flatten());
+        Some(Self {
+            kind,
+            api_key,
+            base_url,
+            model,
+            thinking_effort,
+        })
+    }
+
+    pub fn provider(&self) -> Result<Arc<dyn LlmProvider>, String> {
+        match self.kind {
+            ProviderKind::Claude => {
+                let config = AnthropicConfig {
+                    base_url: self.base_url.clone(),
+                    api_key: non_empty(&self.api_key),
+                    model: self.model.clone(),
+                    thinking_effort: self.thinking_effort,
+                    ..AnthropicConfig::default()
+                };
+                AnthropicProvider::new(config)
+                    .map(|provider| Arc::new(provider) as Arc<dyn LlmProvider>)
+                    .map_err(|error| error.to_string())
+            }
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
+                let config = OpenAiConfig {
+                    base_url: self.base_url.clone(),
+                    api_key: non_empty(&self.api_key),
+                    model: self.model.clone(),
+                    thinking_effort: self.thinking_effort,
+                    ..OpenAiConfig::default()
+                };
+                OpenAiProvider::new(config)
+                    .map(|provider| Arc::new(provider) as Arc<dyn LlmProvider>)
+                    .map_err(|error| error.to_string())
+            }
+            ProviderKind::Gemini => {
+                let config = GeminiConfig {
+                    base_url: self.base_url.clone(),
+                    api_key: non_empty(&self.api_key),
+                    model: self.model.clone(),
+                    thinking_effort: self.thinking_effort,
+                    ..GeminiConfig::default()
+                };
+                GeminiProvider::new(config)
+                    .map(|provider| Arc::new(provider) as Arc<dyn LlmProvider>)
+                    .map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    pub fn models_url(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        match self.kind {
+            ProviderKind::Claude => {
+                if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                }
+            }
+            ProviderKind::Gemini => {
+                if base.ends_with("/v1beta") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1beta/models")
+                }
+            }
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => format!("{base}/models"),
+        }
+    }
+
+    pub async fn fetch_models(&self) -> Result<Vec<String>, String> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let mut request = client.get(self.models_url());
+        match self.kind {
+            ProviderKind::Claude => {
+                request = request
+                    .header("x-api-key", self.api_key.trim())
+                    .header("anthropic-version", "2023-06-01");
+            }
+            ProviderKind::Gemini => {
+                request = request.header("x-goog-api-key", self.api_key.trim());
+            }
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
+                if !self.api_key.trim().is_empty() {
+                    request = request.bearer_auth(self.api_key.trim());
+                }
+            }
+        }
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            return Err(format!("HTTP {status}: {}", truncate(&detail, 800)));
+        }
+        let value: Value = response.json().await.map_err(|error| error.to_string())?;
+        let mut models = parse_model_list(self.kind, &value);
+        models.sort();
+        models.dedup();
+        if models.is_empty() {
+            return Err("sağlayıcı model listesi döndürmedi".into());
+        }
+        Ok(models)
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn parse_model_list(kind: ProviderKind, value: &Value) -> Vec<String> {
+    match kind {
+        ProviderKind::Gemini => value
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter(|model| {
+                        model
+                            .get("supportedGenerationMethods")
+                            .and_then(Value::as_array)
+                            .is_some_and(|methods| {
+                                methods
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .any(|method| method == "generateContent")
+                            })
+                    })
+                    .filter_map(|model| model.get("name").and_then(Value::as_str))
+                    .map(|name| name.strip_prefix("models/").unwrap_or(name).to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ProviderKind::Claude | ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => value
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| model.get("id").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut output: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    output.push_str("...");
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn builds_provider_model_urls() {
+        let mut connection = Connection {
+            kind: ProviderKind::Claude,
+            api_key: "key".into(),
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude".into(),
+            thinking_effort: None,
+        };
+        assert_eq!(
+            connection.models_url(),
+            "https://api.anthropic.com/v1/models"
+        );
+        connection.kind = ProviderKind::Gemini;
+        connection.base_url = "https://generativelanguage.googleapis.com".into();
+        assert_eq!(
+            connection.models_url(),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        connection.kind = ProviderKind::OpenAiCompat;
+        connection.base_url = "http://localhost:1234/v1/".into();
+        assert_eq!(connection.models_url(), "http://localhost:1234/v1/models");
+    }
+
+    #[test]
+    fn parses_openai_and_gemini_model_lists() {
+        let openai = json!({"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]});
+        assert_eq!(
+            parse_model_list(ProviderKind::ChatGpt, &openai),
+            vec!["gpt-4o", "gpt-4o-mini"]
+        );
+        let gemini = json!({"models":[
+            {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]}
+        ]});
+        assert_eq!(
+            parse_model_list(ProviderKind::Gemini, &gemini),
+            vec!["gemini-2.5-flash"]
+        );
+    }
+}

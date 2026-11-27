@@ -1,0 +1,78 @@
+//! Native provider adapters.
+//!
+//! Every adapter implements the same object-safe [`LlmProvider`] trait, so the
+//! agent loop never needs to know which wire protocol is in use.
+
+use std::{env, sync::Arc};
+
+use crate::llm::{LlmError, LlmProvider};
+
+pub mod anthropic;
+pub mod common;
+pub mod gemini;
+pub mod openai;
+
+pub use anthropic::{AnthropicConfig, AnthropicProvider};
+pub use gemini::{GeminiConfig, GeminiProvider};
+pub use openai::{OpenAiConfig, OpenAiProvider};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Mock,
+}
+
+impl ProviderKind {
+    pub fn parse(value: &str) -> Result<Self, LlmError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "openai" | "openai-compatible" => Ok(Self::OpenAi),
+            "anthropic" | "claude" => Ok(Self::Anthropic),
+            "gemini" | "google" => Ok(Self::Gemini),
+            "mock" => Ok(Self::Mock),
+            other => Err(LlmError::Config(format!(
+                "unsupported PITHGRID_PROVIDER={other}; expected openai, anthropic, gemini or mock"
+            ))),
+        }
+    }
+}
+
+/// Selects a provider from `PITHGRID_PROVIDER` (case-insensitive):
+/// `openai` (default), `anthropic`, `gemini` or `mock`.
+pub fn from_env() -> Result<Arc<dyn LlmProvider>, LlmError> {
+    let requested = env::var("PITHGRID_PROVIDER").unwrap_or_else(|_| "openai".into());
+    match ProviderKind::parse(&requested)? {
+        ProviderKind::OpenAi => Ok(Arc::new(OpenAiProvider::from_env()?)),
+        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::from_env()?)),
+        ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::from_env()?)),
+        ProviderKind::Mock => Ok(Arc::new(crate::llm::mock::MockProvider::new())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_provider_aliases_case_insensitively() {
+        assert_eq!(ProviderKind::parse("OpenAI").unwrap(), ProviderKind::OpenAi);
+        assert_eq!(
+            ProviderKind::parse("openai-compatible").unwrap(),
+            ProviderKind::OpenAi
+        );
+        assert_eq!(
+            ProviderKind::parse("Claude").unwrap(),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(ProviderKind::parse("google").unwrap(), ProviderKind::Gemini);
+        assert_eq!(ProviderKind::parse("mock").unwrap(), ProviderKind::Mock);
+        assert_eq!(ProviderKind::parse("").unwrap(), ProviderKind::OpenAi);
+    }
+
+    #[test]
+    fn unknown_provider_is_a_config_error() {
+        let error = ProviderKind::parse("nope").unwrap_err();
+        assert!(matches!(error, LlmError::Config(message) if message.contains("nope")));
+    }
+}

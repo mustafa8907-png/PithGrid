@@ -1,0 +1,396 @@
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use serde_json::{json, Value};
+use tokio::{fs, process::Command, time::timeout};
+
+use crate::llm::{ToolCall, ToolSpec};
+
+const MAX_READ_LINES: usize = 400;
+const MAX_OUTPUT_CHARS: usize = 8_000;
+const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    pub output: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolRegistry {
+    root: PathBuf,
+    max_output_chars: usize,
+    exec_timeout: Duration,
+}
+
+impl ToolRegistry {
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, String> {
+        let root = std::fs::canonicalize(root.as_ref())
+            .map_err(|error| format!("workspace {}: {error}", root.as_ref().display()))?;
+        if !root.is_dir() {
+            return Err(format!("workspace is not a directory: {}", root.display()));
+        }
+        Ok(Self {
+            root,
+            max_output_chars: MAX_OUTPUT_CHARS,
+            exec_timeout: EXEC_TIMEOUT,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Three compact schemas: every extra description costs tokens on
+    /// every model request, so contracts live in the one-line docs.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        vec![
+            ToolSpec {
+                name: "read_lines".into(),
+                description: "Read a 1-based inclusive line range (max 400 lines).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "start": { "type": "integer" },
+                        "end": { "type": "integer" }
+                    },
+                    "required": ["path", "start", "end"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "patch_file".into(),
+                description: "Replace exactly one unique exact substring in a file.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "search": { "type": "string" },
+                        "replace": { "type": "string" }
+                    },
+                    "required": ["path", "search", "replace"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "exec".into(),
+                description: "Run a shell command in the workspace; output is capped.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "cmd": { "type": "string" } },
+                    "required": ["cmd"],
+                    "additionalProperties": false
+                }),
+            },
+        ]
+    }
+
+    pub async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+        let arguments: Value = match serde_json::from_str(&call.arguments) {
+            Ok(value) => value,
+            Err(error) => {
+                return ToolOutcome {
+                    output: format!("invalid arguments: {error}"),
+                    is_error: true,
+                };
+            }
+        };
+
+        let result = match call.name.as_str() {
+            "read_lines" => self.read_lines(&arguments).await,
+            "patch_file" => self.patch_file(&arguments).await,
+            "exec" => self.exec(&arguments).await,
+            other => Err(format!("unknown tool: {other}")),
+        };
+
+        match result {
+            Ok(output) => ToolOutcome {
+                output: truncate_chars(output, self.max_output_chars),
+                is_error: false,
+            },
+            Err(error) => ToolOutcome {
+                output: truncate_chars(error, self.max_output_chars),
+                is_error: true,
+            },
+        }
+    }
+
+    async fn read_lines(&self, arguments: &Value) -> Result<String, String> {
+        let raw_path = required_str(arguments, "path")?;
+        let start = required_usize(arguments, "start")?;
+        let end = required_usize(arguments, "end")?;
+        if start == 0 || end < start {
+            return Err("start must be >= 1 and end >= start".into());
+        }
+        if end - start + 1 > MAX_READ_LINES {
+            return Err(format!("range too large (max {MAX_READ_LINES} lines)"));
+        }
+
+        let path = self.resolve(raw_path).await?;
+        let content = fs::read_to_string(&path)
+            .await
+            .map_err(|error| format!("{raw_path}: {error}"))?;
+        let lines: Vec<&str> = content.lines().collect();
+        let first = start - 1;
+        if first >= lines.len() {
+            return Ok(String::new());
+        }
+        let last = end.min(lines.len());
+        Ok(lines[first..last].join("\n"))
+    }
+
+    async fn patch_file(&self, arguments: &Value) -> Result<String, String> {
+        let raw_path = required_str(arguments, "path")?;
+        let search = required_str(arguments, "search")?;
+        let replace = required_str(arguments, "replace")?;
+        if search.is_empty() {
+            return Err("search must not be empty".into());
+        }
+
+        let path = self.resolve(raw_path).await?;
+        let content = fs::read_to_string(&path)
+            .await
+            .map_err(|error| format!("{raw_path}: {error}"))?;
+        let matches = content.matches(search).count();
+        match matches {
+            0 => return Err(format!("search not found in {raw_path}")),
+            1 => {}
+            count => return Err(format!("search is not unique ({count} matches in {raw_path})")),
+        }
+        let updated = content.replacen(search, replace, 1);
+        fs::write(&path, updated)
+            .await
+            .map_err(|error| format!("{raw_path}: {error}"))?;
+        Ok("ok".into())
+    }
+
+    async fn exec(&self, arguments: &Value) -> Result<String, String> {
+        let cmd = required_str(arguments, "cmd")?;
+        if cmd.trim().is_empty() {
+            return Err("cmd must not be empty".into());
+        }
+
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd");
+            command.arg("/C").arg(cmd);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd);
+            command
+        };
+
+        command
+            .current_dir(&self.root)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command
+            .spawn()
+            .map_err(|error| format!("spawn failed: {error}"))?;
+
+        let output = match timeout(self.exec_timeout, child.wait_with_output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => return Err(format!("exec failed: {error}")),
+            Err(_) => {
+                return Err(format!(
+                    "exec timed out after {}s",
+                    self.exec_timeout.as_secs()
+                ));
+            }
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut text = String::new();
+        if !stdout.is_empty() {
+            text.push_str(&stdout);
+        }
+        if !stderr.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&stderr);
+        }
+        if output.status.success() {
+            if text.is_empty() {
+                Ok("ok".into())
+            } else {
+                Ok(text)
+            }
+        } else {
+            Err(format!(
+                "exit {}\n{text}",
+                output.status.code().unwrap_or(-1)
+            ))
+        }
+    }
+
+    async fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
+        let candidate = Path::new(raw);
+        let candidate = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            self.root.join(candidate)
+        };
+        let canonical = fs::canonicalize(&candidate)
+            .await
+            .map_err(|error| format!("{raw}: {error}"))?;
+        if !canonical.starts_with(&self.root) {
+            return Err(format!("path outside workspace: {raw}"));
+        }
+        Ok(canonical)
+    }
+}
+
+fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string argument: {key}"))
+}
+
+fn required_usize(arguments: &Value, key: &str) -> Result<usize, String> {
+    arguments
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| format!("missing integer argument: {key}"))
+}
+
+fn truncate_chars(mut text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let cut = text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    text.truncate(cut);
+    text.push_str("\n[truncated]");
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "pithgrid-test-{}-{stamp}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "test".into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_inclusive_range() {
+        let dir = TestDir::new();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "read_lines",
+                json!({ "path": "a.txt", "start": 2, "end": 3 }),
+            ))
+            .await;
+        assert!(!outcome.is_error);
+        assert_eq!(outcome.output, "two\nthree");
+    }
+
+    #[tokio::test]
+    async fn patch_requires_unique_match() {
+        let dir = TestDir::new();
+        std::fs::write(dir.path().join("a.txt"), "x x").unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "patch_file",
+                json!({ "path": "a.txt", "search": "x", "replace": "y" }),
+            ))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("not unique"));
+    }
+
+    #[tokio::test]
+    async fn patch_replaces_once() {
+        let dir = TestDir::new();
+        std::fs::write(dir.path().join("a.txt"), "let x = 1;").unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "patch_file",
+                json!({ "path": "a.txt", "search": "1", "replace": "2" }),
+            ))
+            .await;
+        assert!(!outcome.is_error);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "let x = 2;");
+    }
+
+    #[tokio::test]
+    async fn exec_captures_output() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call("exec", json!({ "cmd": "echo pithgrid" })))
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.output.contains("pithgrid"));
+    }
+
+    #[tokio::test]
+    async fn exec_nonzero_is_error() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call("exec", json!({ "cmd": "exit 3" })))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("exit 3"));
+    }
+}

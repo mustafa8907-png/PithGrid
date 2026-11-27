@@ -1,0 +1,402 @@
+use std::{
+    env,
+    io::{self, BufRead, Write},
+    sync::Arc,
+};
+
+use pithgrid_core::{
+    Agent, AgentConfig, AgentEvent, LlmProvider, MockProvider, Pricing, SessionManager,
+    UserCommand,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy)]
+struct Options {
+    mock: bool,
+    auto_approve: bool,
+    resume: bool,
+    session: bool,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("error: {error}\n");
+            print_help();
+            return Ok(());
+        }
+    };
+
+    let workspace = env::current_dir()?;
+    let provider: Arc<dyn LlmProvider> = if options.mock {
+        Arc::new(MockProvider::new())
+    } else {
+        pithgrid_core::providers::from_env()?
+    };
+
+    let mut config = AgentConfig::new(&workspace);
+    config.auto_approve = options.auto_approve;
+    config.max_steps = env_usize("PITHGRID_MAX_STEPS", 12)?.max(1);
+    config.prune_after_turns = env_usize(
+        "PITHGRID_PRUNE_AFTER_TURNS",
+        config.prune_after_turns,
+    )?
+    .max(1);
+    config.prune_min_chars =
+        env_usize("PITHGRID_PRUNE_MIN_CHARS", config.prune_min_chars)?;
+    config.repo_map_tokens = env_usize("PITHGRID_REPO_MAP_TOKENS", config.repo_map_tokens)?;
+    let input_price = env_f64("PITHGRID_INPUT_PRICE", 0.0)?;
+    let output_price = env_f64("PITHGRID_OUTPUT_PRICE", 0.0)?;
+    config.pricing = Pricing {
+        input_per_million: input_price,
+        output_per_million: output_price,
+        cache_read_per_million: env_f64("PITHGRID_CACHE_READ_PRICE", input_price * 0.1)?,
+        cache_write_per_million: env_f64("PITHGRID_CACHE_WRITE_PRICE", input_price * 1.25)?,
+    };
+
+    let (session, history) = if options.session {
+        let manager = SessionManager::new(&workspace);
+        if options.resume {
+            match manager.latest_with_messages()? {
+                Some((session, messages)) => {
+                    println!(
+                        "resumed session {} ({} messages) <- {}",
+                        session.id(),
+                        messages.len(),
+                        session.path().display()
+                    );
+                    (Some(session), messages)
+                }
+                None => {
+                    let session = manager.create()?;
+                    println!(
+                        "no previous session; started {} <- {}",
+                        session.id(),
+                        session.path().display()
+                    );
+                    (Some(session), Vec::new())
+                }
+            }
+        } else {
+            let session = manager.create()?;
+            println!(
+                "session {} <- {}",
+                session.id(),
+                session.path().display()
+            );
+            (Some(session), Vec::new())
+        }
+    } else {
+        if options.resume {
+            eprintln!("warning: --resume ignored because sessions are disabled");
+        }
+        (None, Vec::new())
+    };
+
+    println!(
+        "PithGrid | provider={} model={} | workspace={}",
+        provider.name(),
+        provider.model(),
+        workspace.display()
+    );
+    println!(
+        "token engines: prune after {} turns | repo map budget {} tokens",
+        config.prune_after_turns, config.repo_map_tokens
+    );
+    println!("type /help for commands; approval: y = allow, n = deny");
+
+    let agent = Agent::new(provider, config)?;
+    let (command_tx, command_rx) = mpsc::channel::<UserCommand>(32);
+    let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(256);
+    let agent_task = tokio::spawn(async move {
+        if let Err(error) = agent
+            .run_with_session(command_rx, event_tx, session, history)
+            .await
+        {
+            eprintln!("[agent stopped] {error}");
+        }
+    });
+
+    let (line_tx, mut line_rx) = mpsc::channel::<String>(8);
+    tokio::task::spawn_blocking(move || {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        loop {
+            let mut line = String::new();
+            match input.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line_tx.blocking_send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    print!("> ");
+    io::stdout().flush()?;
+
+    let mut pending_approval: Option<String> = None;
+    let mut streamed = false;
+    let mut input_closed = false;
+
+    loop {
+        tokio::select! {
+            line = line_rx.recv(), if !input_closed => {
+                let Some(line) = line else {
+                    if command_tx.send(UserCommand::Quit).await.is_err() {
+                        break;
+                    }
+                    input_closed = true;
+                    continue;
+                };
+                let line = line.trim();
+                if line.is_empty() {
+                    if pending_approval.is_none() {
+                        print!("> ");
+                        io::stdout().flush()?;
+                    }
+                    continue;
+                }
+
+                if matches!(line, "/quit" | "/exit") {
+                    if command_tx.send(UserCommand::Quit).await.is_err() {
+                        break;
+                    }
+                    input_closed = true;
+                    continue;
+                }
+
+                if let Some(id) = pending_approval.take() {
+                    let answer = line.to_ascii_lowercase();
+                    let allowed = match answer.as_str() {
+                        "y" | "yes" | "e" | "evet" => Some(true),
+                        "n" | "no" | "h" | "hayir" | "hayır" => Some(false),
+                        _ => None,
+                    };
+                    match allowed {
+                        Some(allowed) => {
+                            if command_tx
+                                .send(UserCommand::Approve { id, allowed })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => {
+                            println!("answer y (allow) or n (deny)");
+                            pending_approval = Some(id);
+                            print!("allow? [y/N] ");
+                            io::stdout().flush()?;
+                        }
+                    }
+                    continue;
+                }
+
+                match line {
+                    "/help" => print_help(),
+                    "/compact" => {
+                        if command_tx.send(UserCommand::Compact).await.is_err() {
+                            break;
+                        }
+                        println!("[compact] summarizing the conversation...");
+                    }
+                    other if other.starts_with('/') => {
+                        println!("unknown command; type /help");
+                        print!("> ");
+                        io::stdout().flush()?;
+                    }
+                    prompt => {
+                        if command_tx
+                            .send(UserCommand::Prompt(prompt.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            event = event_rx.recv() => {
+                let Some(event) = event else {
+                    eprintln!("\n[agent channel closed]");
+                    break;
+                };
+                match event {
+                    AgentEvent::TokenStream(text) => {
+                        print!("{text}");
+                        io::stdout().flush()?;
+                        streamed = true;
+                    }
+                    AgentEvent::Thinking(text) => {
+                        print!("[thinking] {text}");
+                        io::stdout().flush()?;
+                        streamed = true;
+                    }
+                    AgentEvent::ToolCall { name, arguments, .. } => {
+                        end_stream(&mut streamed);
+                        println!("[tool] {name} {}", compact_json(&arguments));
+                    }
+                    AgentEvent::ToolResult { name, output, is_error, .. } => {
+                        end_stream(&mut streamed);
+                        let label = if is_error { "[tool error]" } else { "[tool result]" };
+                        println!("{label} {name}: {}", terminal_text(&output, 4_000));
+                    }
+                    AgentEvent::CostUpdate(cost) => {
+                        end_stream(&mut streamed);
+                        println!(
+                            "[tokens] {} in ({} cache read / {} cache write) / {} out | ${:.6} req, ${:.6} session",
+                            cost.input_tokens,
+                            cost.cache_read_input_tokens,
+                            cost.cache_creation_input_tokens,
+                            cost.output_tokens,
+                            cost.request_usd,
+                            cost.session_usd
+                        );
+                    }
+                    AgentEvent::ApprovalRequired { id, tool, arguments } => {
+                        end_stream(&mut streamed);
+                        println!("[approval] {tool} {}", compact_json(&arguments));
+                        print!("allow? [y/N] ");
+                        io::stdout().flush()?;
+                        pending_approval = Some(id);
+                    }
+                    AgentEvent::Compacted { summary, removed } => {
+                        end_stream(&mut streamed);
+                        if removed == 0 {
+                            println!("[compact] nothing to compact");
+                        } else {
+                            println!(
+                                "[compact] replaced {removed} messages; summary:\n{}",
+                                terminal_text(&summary, 2_000)
+                            );
+                        }
+                    }
+                    AgentEvent::Error(message) => {
+                        end_stream(&mut streamed);
+                        eprintln!("[error] {message}");
+                    }
+                    AgentEvent::TurnDone => {
+                        end_stream(&mut streamed);
+                        print!("> ");
+                        io::stdout().flush()?;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(command_tx);
+    agent_task.abort();
+    let _ = agent_task.await;
+    println!();
+    Ok(())
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut options = Options {
+        mock: false,
+        auto_approve: false,
+        resume: false,
+        session: true,
+    };
+    for argument in env::args().skip(1) {
+        match argument.as_str() {
+            "--mock" => options.mock = true,
+            "--yes" | "-y" => options.auto_approve = true,
+            "--resume" => options.resume = true,
+            "--no-session" => options.session = false,
+            "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(options)
+}
+
+fn print_help() {
+    println!(
+        "PithGrid CLI\n\
+         \n\
+         usage: pithgrid [--mock] [--yes] [--resume] [--no-session]\n\
+         \n\
+         --mock        offline mock provider (no API key, no network)\n\
+         --yes         auto-approve patch_file and exec\n\
+         --resume      load the newest .pithgrid/sessions/*.jsonl transcript\n\
+         --no-session  disable transcript recording\n\
+         \n\
+         env: PITHGRID_PROVIDER=openai|anthropic|gemini|mock\n\
+              OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_MAX_TOKENS,\n\
+              OPENAI_PROMPT_CACHE_KEY\n\
+              ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL, ANTHROPIC_MAX_TOKENS\n\
+              GEMINI_API_KEY (or GOOGLE_API_KEY), GEMINI_MODEL, GEMINI_MAX_TOKENS\n\
+              PITHGRID_INPUT_PRICE / PITHGRID_OUTPUT_PRICE (USD per 1M tokens)\n\
+              PITHGRID_CACHE_READ_PRICE / PITHGRID_CACHE_WRITE_PRICE\n\
+              PITHGRID_PRUNE_AFTER_TURNS, PITHGRID_PRUNE_MIN_CHARS\n\
+              PITHGRID_REPO_MAP_TOKENS (0 disables the repo map)\n\
+             PITHGRID_THINKING_EFFORT=auto|low|medium|high\n\
+         \n\
+         commands: /help, /compact, /quit; approvals: y = allow, n = deny"
+    );
+}
+
+fn env_usize(name: &str, default: usize) -> Result<usize, String> {
+    let Some(value) = env::var(name).ok() else {
+        return Ok(default);
+    };
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("{name} must be a non-negative integer"))
+}
+
+fn env_f64(name: &str, default: f64) -> Result<f64, String> {
+    let Some(value) = env::var(name).ok() else {
+        return Ok(default);
+    };
+    value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("{name} must be a number"))
+        .and_then(|value| {
+            if value.is_finite() && value >= 0.0 {
+                Ok(value)
+            } else {
+                Err(format!("{name} must be a finite non-negative number"))
+            }
+        })
+}
+
+fn compact_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "<invalid json>".into())
+}
+
+fn terminal_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut output: String = text.chars().take(max_chars).collect();
+    output.push_str("\n[terminal output truncated]");
+    output
+}
+
+fn end_stream(streamed: &mut bool) {
+    if *streamed {
+        println!();
+        *streamed = false;
+    }
+}

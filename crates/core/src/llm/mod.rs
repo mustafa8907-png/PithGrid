@@ -1,0 +1,188 @@
+use std::{future::Future, pin::Pin};
+
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+pub mod mock;
+pub mod openai;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkingEffort {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn from_config(value: &str) -> Result<Option<Self>, LlmError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "default" => Ok(None),
+            other => Self::parse(other)
+                .map(Some)
+                .ok_or_else(|| LlmError::Config(format!("unsupported thinking effort: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::text(Role::System, content)
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::text(Role::User, content)
+    }
+
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        let content = content.into();
+        Self {
+            role: Role::Assistant,
+            content: (!content.is_empty()).then_some(content),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    fn text(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON string accumulated from the provider stream.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Uncached input tokens billed at the normal input rate.
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    /// Input tokens served from a provider prompt cache (Anthropic/Gemini).
+    pub cache_read_input_tokens: u32,
+    /// Input tokens written to a provider prompt cache (Anthropic).
+    pub cache_creation_input_tokens: u32,
+}
+
+impl Usage {
+    /// Merges cumulative or partial usage reports from a streaming provider.
+    /// Providers either report one final snapshot or split input/output across
+    /// events, so taking the maximum of each counter is safe in both cases.
+    pub fn merge(self, other: Usage) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens.max(other.input_tokens),
+            output_tokens: self.output_tokens.max(other.output_tokens),
+            cache_read_input_tokens: self
+                .cache_read_input_tokens
+                .max(other.cache_read_input_tokens),
+            cache_creation_input_tokens: self
+                .cache_creation_input_tokens
+                .max(other.cache_creation_input_tokens),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_input_tokens == 0
+            && self.cache_creation_input_tokens == 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmEvent {
+    Delta(String),
+    /// Provider reasoning/thinking text delta.
+    Thinking(String),
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments: Option<String>,
+    },
+    Usage(Usage),
+    Done,
+}
+
+pub type LlmStream = Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send>>;
+pub type LlmFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<LlmStream, LlmError>> + Send + 'a>>;
+
+#[derive(Debug, Error)]
+pub enum LlmError {
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("provider: {0}")]
+    Api(String),
+    #[error("protocol: {0}")]
+    Protocol(String),
+    #[error("configuration: {0}")]
+    Config(String),
+}
+
+/// Object-safe provider boundary. Add Anthropic, Gemini or Ollama by
+/// implementing this trait; the agent loop stays unchanged.
+pub trait LlmProvider: Send + Sync {
+    fn name(&self) -> &str;
+    fn model(&self) -> &str;
+    fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a>;
+}

@@ -1,0 +1,64 @@
+use serde_json::Value;
+
+/// Events emitted by the agent core. A UI renders these and never
+/// reaches into the agent's internals.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    /// Assistant text delta. Append immediately.
+    TokenStream(String),
+    /// Provider reasoning/thinking delta. Append to the thinking block.
+    Thinking(String),
+    /// A fully assembled tool call, emitted before approval/execution.
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+    },
+    /// Tool output. `is_error` means the tool rejected or failed.
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+    /// Token usage and cost for the latest model request and session.
+    CostUpdate(CostUpdate),
+    /// The agent paused and needs `UserCommand::Approve` with this id.
+    ApprovalRequired {
+        id: String,
+        tool: String,
+        arguments: Value,
+    },
+    /// A manual `/compact` finished. `removed` is the number of non-system
+    /// messages that were replaced by the summary.
+    Compacted {
+        summary: String,
+        removed: usize,
+    },
+    /// A non-fatal agent/provider error.
+    Error(String),
+    /// The current user turn is complete; more commands may follow.
+    TurnDone,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostUpdate {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cache_read_input_tokens: u32,
+    pub cache_creation_input_tokens: u32,
+    pub request_usd: f64,
+    pub session_usd: f64,
+}
+
+/// Commands accepted by the agent core from any client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserCommand {
+    Prompt(String),
+    /// Replace the conversation with a model-generated technical summary.
+    Compact,
+    Approve { id: String, allowed: bool },
+    /// Stop the active model/tool turn without exiting the session.
+    Cancel,
+    Quit,
+}

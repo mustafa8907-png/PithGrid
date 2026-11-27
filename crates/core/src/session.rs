@@ -1,0 +1,318 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::llm::ChatMessage;
+
+pub const COMPACTED_SUMMARY_PREFIX: &str = "Conversation summary (compacted):\n";
+
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One append-only line in a session transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionRecord {
+    Message { message: ChatMessage },
+    /// A manual `/compact` boundary. Loading a session applies the summary and
+    /// discards every message recorded before it.
+    Compact {
+        summary: String,
+        #[serde(default)]
+        removed: usize,
+    },
+}
+
+/// A single `.pithgrid/sessions/<id>.jsonl` transcript.
+#[derive(Debug, Clone)]
+pub struct Session {
+    id: String,
+    path: PathBuf,
+}
+
+impl Session {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn append(&self, record: &SessionRecord) -> io::Result<()> {
+        let line = serde_json::to_string(record)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(line.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        Ok(())
+    }
+
+    pub fn append_message(&self, message: &ChatMessage) -> io::Result<()> {
+        self.append(&SessionRecord::Message {
+            message: message.clone(),
+        })
+    }
+
+    pub fn append_compaction(&self, summary: impl Into<String>, removed: usize) -> io::Result<()> {
+        self.append(&SessionRecord::Compact {
+            summary: summary.into(),
+            removed,
+        })
+    }
+
+    pub fn records(&self) -> io::Result<Vec<SessionRecord>> {
+        let file = File::open(&self.path)?;
+        let reader = BufReader::new(file);
+        let mut records = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            // A crash can leave one partial trailing line. Ignore malformed
+            // records instead of making the whole session unreadable.
+            if let Ok(record) = serde_json::from_str::<SessionRecord>(&line) {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    /// Replays the transcript. Compaction records clear the accumulated
+    /// history and replace it with a single summary message, matching the
+    /// agent's post-compaction context.
+    pub fn messages(&self) -> io::Result<Vec<ChatMessage>> {
+        let mut messages = Vec::new();
+        for record in self.records()? {
+            match record {
+                SessionRecord::Message { message } => messages.push(message),
+                SessionRecord::Compact { summary, .. } => {
+                    messages.clear();
+                    messages.push(ChatMessage::user(format!(
+                        "{COMPACTED_SUMMARY_PREFIX}{summary}"
+                    )));
+                }
+            }
+        }
+        Ok(messages)
+    }
+}
+
+/// Owns the `.pithgrid/sessions` directory and session naming.
+#[derive(Debug, Clone)]
+pub struct SessionManager {
+    dir: PathBuf,
+}
+
+impl SessionManager {
+    /// Uses `<workspace>/.pithgrid/sessions`.
+    pub fn new(workspace: impl AsRef<Path>) -> Self {
+        Self::from_dir(workspace.as_ref().join(".pithgrid").join("sessions"))
+    }
+
+    pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn create(&self) -> io::Result<Session> {
+        fs::create_dir_all(&self.dir)?;
+        let id = next_session_id();
+        let path = self.dir.join(format!("{id}.jsonl"));
+        // Create eagerly so two sessions created in the same millisecond still
+        // get distinct files (the counter is part of the id).
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        Ok(Session { id, path })
+    }
+
+    pub fn latest(&self) -> io::Result<Option<Session>> {
+        Ok(self.list()?.pop())
+    }
+
+    pub fn list(&self) -> io::Result<Vec<Session>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+            })
+            .collect();
+        paths.sort();
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                let id = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                Session { id, path }
+            })
+            .collect())
+    }
+
+    /// Loads the newest session and its replayable history in one step.
+    pub fn latest_with_messages(&self) -> io::Result<Option<(Session, Vec<ChatMessage>)>> {
+        let Some(session) = self.latest()? else {
+            return Ok(None);
+        };
+        let messages = session.messages()?;
+        Ok(Some((session, messages)))
+    }
+}
+
+fn next_session_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Fixed-width fields keep lexicographic filename order chronological.
+    format!(
+        "{millis:013}-{:06}-{counter:06}",
+        std::process::id() % 1_000_000
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use crate::llm::{Role, ToolCall};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "pithgrid-session-test-{}-{stamp}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn appends_and_replays_messages() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create().unwrap();
+        let user = ChatMessage::user("hello");
+        let assistant = ChatMessage::assistant(
+            "reading",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_lines".into(),
+                arguments: r#"{"path":"a.rs","start":1,"end":2}"#.into(),
+            }],
+        );
+        let tool = ChatMessage::tool("call_1", "line");
+        session.append_message(&user).unwrap();
+        session.append_message(&assistant).unwrap();
+        session.append_message(&tool).unwrap();
+
+        let messages = session.messages().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].tool_calls[0].name, "read_lines");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_1"));
+        assert!(session.path().ends_with(format!("{}.jsonl", session.id())));
+    }
+
+    #[test]
+    fn compaction_resets_replayed_context() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create().unwrap();
+        session
+            .append_message(&ChatMessage::system("system"))
+            .unwrap();
+        session
+            .append_message(&ChatMessage::user("old work"))
+            .unwrap();
+        session.append_compaction("goal + decisions", 1).unwrap();
+        session
+            .append_message(&ChatMessage::user("new work"))
+            .unwrap();
+
+        let messages = session.messages().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::User);
+        assert!(messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("goal + decisions"));
+        assert_eq!(messages[1].content.as_deref(), Some("new work"));
+    }
+
+    #[test]
+    fn latest_returns_newest_session() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let first = manager.create().unwrap();
+        let second = manager.create().unwrap();
+        assert_ne!(first.id(), second.id());
+        let latest = manager.latest().unwrap().unwrap();
+        assert_eq!(latest.id(), second.id());
+        assert!(latest.path().ends_with(format!("{}.jsonl", second.id())));
+    }
+
+    #[test]
+    fn list_returns_sessions_in_chronological_order() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let first = manager.create().unwrap();
+        let second = manager.create().unwrap();
+        let sessions = manager.list().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id(), first.id());
+        assert_eq!(sessions[1].id(), second.id());
+    }
+
+    #[test]
+    fn missing_directory_has_no_latest_session() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        assert!(manager.latest().unwrap().is_none());
+    }
+}
