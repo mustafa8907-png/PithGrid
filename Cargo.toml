@@ -1,6 +1,30 @@
+[package]
+name = "pithgrid-tui"
+description = "Pith terminal client for pithgrid-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The package lives at the workspace root so `cargo install --path .` works
+# from the project folder and installs the binary as `pith`.
+[[bin]]
+name = "pith"
+path = "crates/tui/src/main.rs"
+
+[dependencies]
+crossterm.workspace = true
+futures-util.workspace = true
+pithgrid-core = { path = "crates/core" }
+ratatui.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/cli", "crates/tui"]
+members = ["crates/core", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"

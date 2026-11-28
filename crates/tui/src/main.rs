@@ -14,10 +14,14 @@ use pithgrid_core::{
     Session, SessionManager, ThinkingEffort, UserCommand,
 };
 use providers::Connection;
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{backend::CrosstermBackend, Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 
-const HELP: &str = "Pith TUI commands:\n\
+/// Rows the client occupies inside the current terminal. Everything above
+/// stays in the scrollback history.
+const INLINE_HEIGHT: u16 = 22;
+
+const HELP: &str = "PithGrid TUI commands:\n\
   /about      show version and workspace information\n\
   /new        start a fresh session\n\
   /sessions   list and resume saved sessions\n\
@@ -28,10 +32,12 @@ const HELP: &str = "Pith TUI commands:\n\
   /quit       exit (also /q)\n\
   \n\
   Enter sends; Shift+Enter inserts a newline.\n\
+  Shift+Tab switches the permission mode; ? lists shortcuts.\n\
   PgUp/PgDn or mouse wheel scroll the chat.\n\
   Click a tool/thinking block, or press Ctrl+t, to expand it.\n\
   Press Esc once, then Esc again, to stop the active model.\n\
-  Approvals: Y/E allow, N/H deny, A auto-approve this session.";
+  Approvals: Y/E allow, N/H deny, A auto-approve this session.\n\
+  Ctrl+C, or Esc on an empty prompt, exits PithGrid.";
 
 #[derive(Debug, Clone, Copy)]
 struct Options {
@@ -164,18 +170,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.set_thinking_effort(runtime.thinking_effort);
     app.restore_history(&history);
     app.push_notice(session_notice);
-    app.push_notice("Pith ready. Type / for commands.");
+    app.push_notice("PithGrid ready. Type / for commands, ? for shortcuts.");
+    app.context_window = env_usize("PITHGRID_CONTEXT_WINDOW", app.context_window)?;
 
     let (fetch_tx, mut fetch_rx) = mpsc::channel::<Result<Vec<String>, String>>(1);
     terminal::install_panic_hook();
+    // Inline viewport: the UI takes over the rows below the cursor and never
+    // touches the alternate screen, so the shell history above survives.
     let _terminal_guard = terminal::TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
-    terminal.clear()?;
+    let mut terminal = Terminal::with_options(
+        CrosstermBackend::new(std::io::stdout()),
+        TerminalOptions {
+            viewport: Viewport::Inline(INLINE_HEIGHT),
+        },
+    )?;
     let mut key_events = EventStream::new();
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(120));
 
     loop {
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        terminal.draw(|frame| {
+            terminal::record_viewport_bottom(frame.area().bottom());
+            ui::draw(frame, &mut app);
+        })?;
         tokio::select! {
             biased;
             terminal_event = key_events.next() => {
@@ -229,8 +245,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 };
                 app.handle_event(agent_event);
-                if app.auto_approve_session {
-                    if let Some(request) = app.pending_approval.take() {
+                if let Some(request) = app.pending_approval.take() {
+                    if app.auto_approves(&request.tool) {
                         runtime
                             .agent
                             .command_tx
@@ -239,6 +255,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 allowed: true,
                             })
                             .await?;
+                    } else {
+                        app.pending_approval = Some(request);
                     }
                 }
             }
@@ -334,11 +352,12 @@ async fn submit_command(
         }
         "/help" => app.push_notice(HELP),
         "/about" => app.push_notice(format!(
-            "Pith CLI v{}\nWorkspace: {}\nProvider: {}\nModel: {}",
+            "PithGrid CLI v{}\nWorkspace: {}\nProvider: {}\nModel: {}\nRepo map: {} tok",
             env!("CARGO_PKG_VERSION"),
             runtime.workspace.display(),
             app.provider,
-            app.model
+            app.model,
+            app.repo_map_tokens
         )),
         "/model" | "/models" => {
             if let Some(connection) = runtime.connection.clone() {
@@ -536,7 +555,7 @@ fn parse_args() -> Result<Options, String> {
 
 fn print_help() {
     println!(
-        "Pith TUI\n\
+        "PithGrid TUI\n\
          \n\
          usage: pith [--mock] [--yes] [--resume] [--no-session]\n\
          \n\
@@ -548,6 +567,7 @@ fn print_help() {
          env: PITHGRID_PROVIDER=openai|anthropic|gemini|mock\n\
               PITHGRID_INPUT_PRICE / PITHGRID_OUTPUT_PRICE (USD per 1M tokens)\n\
               PITHGRID_CACHE_READ_PRICE / PITHGRID_CACHE_WRITE_PRICE\n\
+              PITHGRID_CONTEXT_WINDOW (tokens, drives the ctx gauge)\n\
               PITHGRID_PRUNE_AFTER_TURNS, PITHGRID_PRUNE_MIN_CHARS\n\
               PITHGRID_REPO_MAP_TOKENS (0 disables the repo map)\n\
              PITHGRID_THINKING_EFFORT=auto|low|medium|high\n\

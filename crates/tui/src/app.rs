@@ -15,16 +15,26 @@ use crate::{
     providers::{Connection, ProviderKind},
 };
 
-const BORDER: Color = Color::Rgb(48, 54, 61);
-const TEXT: Color = Color::Rgb(230, 237, 243);
+// The UI paints no background of its own: neutral text follows the terminal
+// theme and only the accents use fixed colors.
+const BORDER: Color = Color::DarkGray;
+const TEXT: Color = Color::Reset;
 const USER: Color = Color::Rgb(88, 166, 255);
-const ASSISTANT: Color = Color::Rgb(63, 185, 80);
+/// PithGrid brand green.
+pub const ACCENT: Color = Color::Rgb(52, 211, 153);
+const ASSISTANT: Color = ACCENT;
 const TOOL: Color = Color::Rgb(88, 166, 255);
 const THINKING: Color = Color::Rgb(188, 140, 255);
 const WARNING: Color = Color::Rgb(210, 153, 34);
 const ERROR: Color = Color::Rgb(248, 81, 73);
+/// Bullet in front of informational and warning lines.
+pub const NOTICE: Color = Color::Rgb(235, 128, 52);
 
-pub const PRODUCT_NAME: &str = "Pith";
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
+
+pub const PRODUCT_NAME: &str = "PithGrid";
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/about", "Show version and workspace information"),
@@ -35,9 +45,45 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
     ("/thinking", "Select thinking effort"),
-    ("/quit", "Exit Pith"),
-    ("/q", "Exit Pith"),
+    ("/quit", "Exit PithGrid"),
+    ("/q", "Exit PithGrid"),
 ];
+
+/// Rows of the `?` shortcuts popup.
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("Enter", "Send the message, Shift+Enter adds a newline"),
+    ("/", "Browse commands"),
+    ("?", "Show this list"),
+    ("Shift+Tab", "Switch permission mode (Default / Accept Edits)"),
+    ("PgUp PgDn", "Scroll the transcript, or use the mouse wheel"),
+    ("Click Ctrl+t", "Expand a tool or thinking block"),
+    ("Esc Esc", "Stop the model while it is working"),
+    ("Y E N H A", "Allow, deny or auto-approve a tool call"),
+    ("Esc Ctrl+C", "Leave PithGrid; Esc backs out one screen at a time"),
+];
+
+/// How much the agent may do before it has to ask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Every `patch_file` and `exec` call needs an approval.
+    #[default]
+    Default,
+    /// File edits run unasked; commands still need an approval.
+    AcceptEdits,
+}
+
+impl PermissionMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::AcceptEdits,
+            Self::AcceptEdits => Self::Default,
+        }
+    }
+
+    fn allows(self, tool: &str) -> bool {
+        self == Self::AcceptEdits && tool == "patch_file"
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
@@ -93,6 +139,8 @@ pub enum ClickAction {
     Thinking(usize),
     Approval { allowed: bool, auto: bool },
     CloseOverlay,
+    /// The `? for shortcuts` hint in the transcript footer.
+    OpenShortcuts,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +162,8 @@ pub enum Overlay {
     Sessions(SessionsModal),
     Thinking(ThinkingModal),
     Inspector(String),
+    /// Key reference opened with `?`.
+    Shortcuts,
 }
 
 #[derive(Debug, Clone)]
@@ -181,9 +231,12 @@ pub struct App {
     pub session_id: Option<String>,
     pub thinking_effort: Option<ThinkingEffort>,
     pub cost: Option<CostUpdate>,
+    /// Tokens the current model can address; drives the `ctx` gauge.
+    pub context_window: usize,
     entries: Vec<ChatEntry>,
     pub pending_approval: Option<ApprovalRequest>,
     pub overlay: Option<Overlay>,
+    pub permission_mode: PermissionMode,
     pub auto_approve_session: bool,
     pub busy: bool,
     pub follow_tail: bool,
@@ -221,9 +274,11 @@ impl App {
             session_id,
             thinking_effort: None,
             cost: None,
+            context_window: DEFAULT_CONTEXT_WINDOW,
             entries: Vec::new(),
             pending_approval: None,
             overlay: None,
+            permission_mode: PermissionMode::Default,
             auto_approve_session: false,
             busy: false,
             follow_tail: true,
@@ -298,13 +353,6 @@ impl App {
                 }
             }
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        !self
-            .entries
-            .iter()
-            .any(|entry| !matches!(entry, ChatEntry::Notice(_)))
     }
 
     pub fn reset_chat(&mut self) {
@@ -443,6 +491,10 @@ impl App {
     }
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Action {
+        if Self::is_quit(code, modifiers) {
+            return Action::Quit;
+        }
+
         if let Some(overlay) = self.overlay.take() {
             let (next, action) = self.handle_overlay(overlay, code, modifiers);
             self.overlay = next;
@@ -450,22 +502,11 @@ impl App {
         }
 
         if let Some(request) = self.pending_approval.take() {
-            if let KeyCode::Char(character) = code {
-                let allowed = match character.to_ascii_lowercase() {
-                    'y' | 'e' => Some(true),
-                    'n' | 'h' => Some(false),
-                    'a' => {
-                        self.auto_approve_session = true;
-                        Some(true)
-                    }
-                    _ => None,
+            if let Some(allowed) = self.approval_choice(code) {
+                return Action::Approve {
+                    id: request.id,
+                    allowed,
                 };
-                if let Some(allowed) = allowed {
-                    return Action::Approve {
-                        id: request.id,
-                        allowed,
-                    };
-                }
             }
             self.pending_approval = Some(request);
             return Action::None;
@@ -517,7 +558,7 @@ impl App {
 
         if modifiers.contains(KeyModifiers::CONTROL) {
             return match code {
-                KeyCode::Char('c' | 'd') => Action::Quit,
+                KeyCode::Char('d') => Action::Quit,
                 KeyCode::Char('u') => {
                     self.input.clear();
                     Action::None
@@ -547,6 +588,16 @@ impl App {
             KeyCode::Enter => {
                 self.slash_dismissed = false;
                 Action::Submit(self.input.take())
+            }
+            KeyCode::BackTab => {
+                self.cycle_permission_mode();
+                Action::None
+            }
+            // `?` opens the shortcuts only while the prompt is empty; once
+            // there is a draft it is an ordinary character.
+            KeyCode::Char('?') if self.input.is_empty() => {
+                self.overlay = Some(Overlay::Shortcuts);
+                Action::None
             }
             KeyCode::Char('t') => {
                 self.toggle_last_block();
@@ -606,11 +657,48 @@ impl App {
                 self.cycle_block(1);
                 Action::None
             }
+            // Esc backs out one step at a time: a draft first, then PithGrid.
             KeyCode::Esc => {
-                self.input.clear();
-                Action::None
+                if self.input.is_empty() {
+                    Action::Quit
+                } else {
+                    self.input.clear();
+                    Action::None
+                }
             }
             _ => Action::None,
+        }
+    }
+
+    /// Ctrl+C leaves from every screen, popups and approvals included.
+    fn is_quit(code: KeyCode, modifiers: KeyModifiers) -> bool {
+        modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char(character) if character.eq_ignore_ascii_case(&'c'))
+    }
+
+    /// Keys accepted while a tool call is waiting: allow, deny, or allow
+    /// everything for the rest of the session. Esc denies.
+    fn approval_choice(&mut self, code: KeyCode) -> Option<bool> {
+        if let KeyCode::Char(character) = code {
+            match character.to_ascii_lowercase() {
+                'y' | 'e' => return Some(true),
+                'n' | 'h' => return Some(false),
+                'a' => {
+                    self.auto_approve_session = true;
+                    return Some(true);
+                }
+                _ => {}
+            }
+        }
+        (code == KeyCode::Esc).then_some(false)
+    }
+
+    fn cycle_permission_mode(&mut self) {
+        if self.auto_approve_session {
+            self.auto_approve_session = false;
+            self.permission_mode = PermissionMode::Default;
+        } else {
+            self.permission_mode = self.permission_mode.next();
         }
     }
 
@@ -626,16 +714,7 @@ impl App {
     }
 
     pub fn spinner(&self) -> &'static str {
-        match self.animation_frame % 4 {
-            0 => "|",
-            1 => "/",
-            2 => "-",
-            _ => "\\",
-        }
-    }
-
-    pub fn stop_warning(&self) -> bool {
-        self.stop_armed
+        SPINNER[(self.animation_frame % SPINNER.len() as u64) as usize]
     }
 
     pub fn slash_menu_visible(&self) -> bool {
@@ -778,6 +857,10 @@ impl App {
                 self.overlay = None;
                 Action::None
             }
+            ClickAction::OpenShortcuts => {
+                self.overlay = Some(Overlay::Shortcuts);
+                Action::None
+            }
             ClickAction::Command(command) => Action::Submit(command.to_string()),
             ClickAction::Provider(index) => {
                 if let Some(Overlay::Models(ModelModal::Providers { selected })) =
@@ -918,16 +1001,60 @@ impl App {
         }
     }
 
-    pub fn status(&self) -> &'static str {
-        if self.pending_approval.is_some() {
-            "approval"
-        } else if self.busy {
-            "working"
-        } else if self.auto_approve_session {
-            "auto"
+    /// Left side of the composer status row: the permission mode and what
+    /// Shift+Tab switches to.
+    pub fn permission_hint(&self) -> &'static str {
+        if self.auto_approve_session {
+            "Auto-approve all Shift+Tab to Default"
         } else {
-            "ready"
+            match self.permission_mode {
+                PermissionMode::Default => "Default Shift+Tab to Accept Edits",
+                PermissionMode::AcceptEdits => "Accept Edits Shift+Tab to Default",
+            }
         }
+    }
+
+    /// Right side of the composer status row.
+    pub fn status_text(&self) -> String {
+        let cost = self
+            .cost
+            .as_ref()
+            .filter(|cost| cost.session_usd > 0.0)
+            .map(|cost| format!(" · ${:.4} session", cost.session_usd))
+            .unwrap_or_default();
+        if self.stop_armed {
+            return "Esc again to stop".into();
+        }
+        if self.pending_approval.is_some() {
+            return format!("approval required{cost}");
+        }
+        if self.busy {
+            return format!("{} working{cost}", self.spinner());
+        }
+        if self.auto_approve_session {
+            return format!("ready · auto-approve on{cost}");
+        }
+        format!("ready{cost}")
+    }
+
+    /// Share of the context window taken by the latest prompt, as whole percent.
+    pub fn context_percent(&self) -> u8 {
+        let Some(cost) = &self.cost else {
+            return 0;
+        };
+        let prompt =
+            u64::from(cost.input_tokens) + u64::from(cost.cache_read_input_tokens) + u64::from(cost.cache_creation_input_tokens);
+        let percent = prompt as f64 / self.context_window.max(1) as f64 * 100.0;
+        percent.round().clamp(0.0, 100.0) as u8
+    }
+
+    /// Whether a tool call may run unasked in the current permission mode.
+    pub fn auto_approves(&self, tool: &str) -> bool {
+        self.auto_approve_session || self.permission_mode.allows(tool)
+    }
+
+    pub fn input_line_count(&self) -> usize {
+        self.input.line_count()
     }
 
     #[cfg(test)]
@@ -1037,10 +1164,10 @@ impl App {
                     lines.push(border_line(width, "", '└', '┘', WARNING));
                 }
                 ChatEntry::Notice(text) => {
-                    push_prefixed(&mut lines, text, width, "· ", Style::default().fg(BORDER));
+                    push_bulleted(&mut lines, text, width, NOTICE, Style::default().fg(TEXT));
                 }
                 ChatEntry::Error(text) => {
-                    push_prefixed(&mut lines, text, width, "! ", Style::default().fg(ERROR));
+                    push_bulleted(&mut lines, text, width, ERROR, Style::default().fg(ERROR));
                 }
             }
         }
@@ -1085,6 +1212,10 @@ impl App {
         modifiers: KeyModifiers,
     ) -> (Option<Overlay>, Action) {
         match overlay {
+            Overlay::Shortcuts => match code {
+                KeyCode::Esc => (None, Action::None),
+                _ => (Some(Overlay::Shortcuts), Action::None),
+            },
             Overlay::Inspector(id) => match code {
                 KeyCode::Up | KeyCode::PageUp => {
                     self.scroll_inspector(-3);
@@ -1396,7 +1527,8 @@ impl App {
                             connection.model = model;
                             (None, Action::ConnectProvider(connection))
                         }
-                        KeyCode::Esc => (
+                        // Tab and Esc both drop the manual entry for the list.
+                        KeyCode::Tab | KeyCode::Esc => (
                             Some(Overlay::Models(ModelModal::Models {
                                 connection,
                                 models,
@@ -1431,7 +1563,8 @@ impl App {
                             Action::None,
                         );
                     }
-                    KeyCode::Char('m' | 'M') => {
+                    // Tab switches to the Custom entry, like `m`.
+                    KeyCode::Tab | KeyCode::Char('m' | 'M') => {
                         return (
                             Some(Overlay::Models(ModelModal::Models {
                                 connection,
@@ -1964,6 +2097,26 @@ fn tool_summary(name: &str, arguments: &Value) -> String {
     }
 }
 
+/// Bullet on the first line, hanging indent on the wrapped ones.
+fn push_bulleted(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    bullet: Color,
+    style: Style,
+) {
+    let content_width = width.saturating_sub(2).max(1);
+    for (index, line) in hard_wrap(text, content_width).into_iter().enumerate() {
+        lines.push(Line::from(vec![
+            Span::styled(
+                if index == 0 { "● " } else { "  " },
+                Style::default().fg(bullet),
+            ),
+            Span::styled(line, style),
+        ]));
+    }
+}
+
 fn push_prefixed(
     lines: &mut Vec<Line<'static>>,
     text: &str,
@@ -2183,7 +2336,7 @@ mod tests {
         let mut app = App::new("mock", "mock", 0, None);
         app.busy = true;
         assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::None);
-        assert!(app.stop_warning());
+        assert!(app.stop_armed);
         assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::Cancel);
     }
 
@@ -2354,6 +2507,129 @@ mod tests {
         let rendered = render_text(&app, 80);
         assert!(rendered.contains("[Pruned]"));
         assert!(rendered.contains("4 messages replaced"));
+    }
+
+    #[test]
+    fn escape_backs_out_of_a_draft_before_quitting() {
+        let mut app = App::new("mock", "mock", 0, None);
+        for character in "draft".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::None);
+        assert!(app.input.is_empty());
+        assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::Quit);
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_popups_and_approvals() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_models();
+        assert_eq!(
+            app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Action::Quit
+        );
+
+        app.overlay = None;
+        app.pending_approval = Some(ApprovalRequest {
+            id: "call-1".into(),
+            tool: "exec".into(),
+            arguments: json!({"cmd": "ls"}),
+        });
+        assert_eq!(
+            app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Action::Quit
+        );
+        assert_eq!(
+            app.handle_key(KeyCode::Esc, KeyModifiers::NONE),
+            Action::Approve {
+                id: "call-1".into(),
+                allowed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn question_mark_opens_shortcuts_only_on_an_empty_prompt() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, Some(Overlay::Shortcuts)));
+        assert!(app.input.is_empty());
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.overlay.is_none());
+
+        app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.input.text(), "a?");
+    }
+
+    #[test]
+    fn shift_tab_cycles_permission_modes() {
+        let mut app = App::new("mock", "mock", 0, None);
+        assert_eq!(app.permission_hint(), "Default Shift+Tab to Accept Edits");
+        assert!(!app.auto_approves("patch_file"));
+
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.permission_hint(), "Accept Edits Shift+Tab to Default");
+        assert!(app.auto_approves("patch_file"));
+        assert!(!app.auto_approves("exec"));
+
+        app.auto_approve_session = true;
+        assert_eq!(app.permission_hint(), "Auto-approve all Shift+Tab to Default");
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert!(!app.auto_approve_session);
+        assert_eq!(app.permission_mode, PermissionMode::Default);
+    }
+
+    #[test]
+    fn context_percent_tracks_the_latest_prompt_size() {
+        let mut app = App::new("mock", "mock", 0, None);
+        assert_eq!(app.context_percent(), 0);
+        app.cost = Some(CostUpdate {
+            input_tokens: 60_000,
+            cache_read_input_tokens: 40_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 10,
+            request_usd: 0.0,
+            session_usd: 0.0,
+        });
+        assert_eq!(app.context_percent(), 50);
+        app.context_window = 100;
+        assert_eq!(app.context_percent(), 100);
+    }
+
+    #[test]
+    fn notices_render_with_a_bullet_and_hanging_indent() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.push_notice("first line\nsecond line");
+        let chat = render_text(&app, 80);
+        assert!(chat.contains("● first line"));
+        assert!(chat.contains("  second line"));
+    }
+
+    #[test]
+    fn tab_switches_between_model_list_and_custom_entry() {
+        let mut app = App::new("mock", "mock", 0, None);
+        let connection = Connection {
+            kind: ProviderKind::ChatGpt,
+            name: ProviderKind::ChatGpt.label().into(),
+            api_key: "key".into(),
+            base_url: ProviderKind::ChatGpt.default_base_url().into(),
+            model: "gpt-4o-mini".into(),
+            thinking_effort: None,
+        };
+        app.start_model_fetch(connection);
+        app.finish_model_fetch(Ok(vec!["gpt-4o".into()]));
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Models { manual: true, .. }))
+        ));
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Models { manual: false, .. }))
+        ));
     }
 
     fn render_text(app: &App, width: u16) -> String {

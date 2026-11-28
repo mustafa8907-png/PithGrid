@@ -186,7 +186,7 @@ impl InputEditor {
         output
     }
 
-    fn line_count(&self) -> usize {
+    pub fn line_count(&self) -> usize {
         self.chars.iter().filter(|character| **character == '\n').count() + 1
     }
 
