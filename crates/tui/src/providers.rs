@@ -28,7 +28,7 @@ impl ProviderKind {
             Self::Claude => "Claude",
             Self::ChatGpt => "ChatGPT",
             Self::Gemini => "Gemini",
-            Self::OpenAiCompat => "OpenAI uyumlu",
+            Self::OpenAiCompat => "OpenAI-compatible",
         }
     }
 
@@ -58,6 +58,7 @@ impl ProviderKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
     pub kind: ProviderKind,
+    pub name: String,
     pub api_key: String,
     pub base_url: String,
     pub model: String,
@@ -110,6 +111,7 @@ impl Connection {
             .and_then(|value| ThinkingEffort::from_config(&value).ok().flatten());
         Some(Self {
             kind,
+            name: kind.label().to_string(),
             api_key,
             base_url,
             model,
@@ -211,7 +213,7 @@ impl Connection {
         models.sort();
         models.dedup();
         if models.is_empty() {
-            return Err("sağlayıcı model listesi döndürmedi".into());
+            return Err("provider returned no models".into());
         }
         Ok(models)
     }
@@ -279,6 +281,7 @@ mod tests {
     fn builds_provider_model_urls() {
         let mut connection = Connection {
             kind: ProviderKind::Claude,
+            name: ProviderKind::Claude.label().into(),
             api_key: "key".into(),
             base_url: "https://api.anthropic.com".into(),
             model: "claude".into(),

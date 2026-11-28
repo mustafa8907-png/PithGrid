@@ -1,5 +1,12 @@
-/// Deliberately short: tool descriptions carry the detailed contract.
-pub const SYSTEM_PROMPT: &str = "You are a coding agent. Inspect before editing; never invent file contents. Use tools, then reply tersely with what changed and how it was checked.";
+/// Stable, cacheable operating instructions. Tool descriptions carry the
+/// detailed tool contract; this prefix carries engineering discipline.
+pub const SYSTEM_PROMPT: &str = "Work in the user's repository with precise, verified engineering.\n\
+Before changing code, read the relevant files and surrounding context; never guess file contents, APIs, or paths.\n\
+Prefer the smallest correct change that satisfies the request; preserve existing style and public contracts unless asked to change them.\n\
+Use tools for inspection, edits, and execution. Batch independent reads and read only the ranges needed. After edits, run the narrowest relevant check and report actual results.\n\
+Do not claim success without evidence. If a check cannot run, say so explicitly.\n\
+Keep replies concise and technical: what changed, where, and how it was verified. Ask only when blocked by a decision that cannot be inferred.\n\
+Never expose secrets, never run destructive commands without explicit approval, and respect approval prompts for patch_file and exec.";
 
 /// Builds the stable system prefix. The repo map is appended only when it has
 /// content; it is built once per session so the prefix remains cacheable.
@@ -22,6 +29,13 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn system_prompt_has_no_role_definition() {
+        assert!(!SYSTEM_PROMPT.contains("You are"));
+        assert!(!SYSTEM_PROMPT.contains("you are"));
+        assert!(SYSTEM_PROMPT.contains("verified"));
+    }
 
     #[test]
     fn repo_map_is_appended_after_the_stable_prefix() {

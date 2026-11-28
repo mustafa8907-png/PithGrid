@@ -17,14 +17,15 @@ use providers::Connection;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
 
-const HELP: &str = "PithGrid TUI commands:\n\
-  /new       start a fresh session\n\
-  /sessions  list and resume saved sessions\n\
-  /compact   summarize and compact the conversation\n\
-  /help      show this help\n\
-  /models    connect a provider and choose a model\n\
-  /thinking  select thinking effort (Auto/Low/Medium/High)\n\
-  /quit      exit (also /q)\n\
+const HELP: &str = "Pith TUI commands:\n\
+  /about      show version and workspace information\n\
+  /new        start a fresh session\n\
+  /sessions   list and resume saved sessions\n\
+  /compact    summarize and compact the conversation\n\
+  /help       show this help\n\
+  /model      connect a provider and choose a model\n\
+  /thinking   select thinking effort (Auto/Low/Medium/High)\n\
+  /quit       exit (also /q)\n\
   \n\
   Enter sends; Shift+Enter inserts a newline.\n\
   PgUp/PgDn or mouse wheel scroll the chat.\n\
@@ -133,7 +134,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let repo_map_tokens = RepoMap::build(&workspace, config.repo_map_tokens).estimated_tokens();
-    let provider_name = provider.name().to_string();
+    let provider_name = connection
+        .as_ref()
+        .map(|connection| connection.name.clone())
+        .unwrap_or_else(|| provider.name().to_string());
     let provider_model = provider.model().to_string();
     let session_id = session.as_ref().map(|session| session.id().to_string());
     let history_for_agent = history.clone();
@@ -156,10 +160,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         session_id,
     );
     app.auto_approve_session = options.auto_approve;
+    app.workspace = runtime.workspace.display().to_string();
     app.set_thinking_effort(runtime.thinking_effort);
     app.restore_history(&history);
     app.push_notice(session_notice);
-    app.push_notice("PithGrid TUI ready. Type / for commands.");
+    app.push_notice("Pith ready. Type / for commands.");
 
     let (fetch_tx, mut fetch_rx) = mpsc::channel::<Result<Vec<String>, String>>(1);
     terminal::install_panic_hook();
@@ -189,17 +194,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
-                            app.handle_mouse_click(mouse.column, mouse.row);
+                            let action = app.handle_mouse_click(mouse.column, mouse.row);
+                            if handle_action(action, &mut app, &mut runtime, &fetch_tx).await? {
+                                break;
+                            }
                         }
-                        MouseEventKind::ScrollUp => app.scroll_chat(-3),
-                        MouseEventKind::ScrollDown => app.scroll_chat(3),
+                        MouseEventKind::ScrollUp => {
+                            if app.modal_area.contains((mouse.column, mouse.row).into()) {
+                                app.scroll_overlay(-1);
+                            } else if app.inspector_area.contains((mouse.column, mouse.row).into()) {
+                                app.scroll_inspector(-3);
+                            } else {
+                                app.scroll_chat(-3);
+                            }
+                        }
+                        MouseEventKind::ScrollDown => {
+                            if app.modal_area.contains((mouse.column, mouse.row).into()) {
+                                app.scroll_overlay(1);
+                            } else if app.inspector_area.contains((mouse.column, mouse.row).into()) {
+                                app.scroll_inspector(3);
+                            } else {
+                                app.scroll_chat(3);
+                            }
+                        }
                         _ => {}
                     },
-                    Event::Paste(text) => {
-                        for character in text.chars() {
-                            app.input.insert(character);
-                        }
-                    }
+                    Event::Paste(text) => app.handle_paste(&text),
                     Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => {}
                 }
             }
@@ -254,7 +274,7 @@ async fn handle_action(
             let _ = runtime.agent.command_tx.send(UserCommand::Cancel).await;
         }
         Action::Submit(text) => {
-            if submit_command(text, app, runtime).await? {
+            if submit_command(text, app, runtime, fetch_tx).await? {
                 return Ok(true);
             }
         }
@@ -301,6 +321,7 @@ async fn submit_command(
     text: String,
     app: &mut App,
     runtime: &mut Runtime,
+    fetch_tx: &mpsc::Sender<Result<Vec<String>, String>>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let text = text.trim();
     if text.is_empty() {
@@ -312,7 +333,24 @@ async fn submit_command(
             return Ok(true);
         }
         "/help" => app.push_notice(HELP),
-        "/models" => app.open_models(),
+        "/about" => app.push_notice(format!(
+            "Pith CLI v{}\nWorkspace: {}\nProvider: {}\nModel: {}",
+            env!("CARGO_PKG_VERSION"),
+            runtime.workspace.display(),
+            app.provider,
+            app.model
+        )),
+        "/model" | "/models" => {
+            if let Some(connection) = runtime.connection.clone() {
+                app.start_model_fetch(connection.clone());
+                let tx = fetch_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(connection.fetch_models().await).await;
+                });
+            } else {
+                app.open_models();
+            }
+        }
         "/thinking" => app.open_thinking(),
         "/sessions" => {
             let manager = SessionManager::new(&runtime.workspace);
@@ -426,7 +464,10 @@ async fn restart_agent(
         Some(connection) => connection.provider()?,
         None => Arc::new(MockProvider::new()),
     };
-    let provider_name = provider.name().to_string();
+    let provider_name = connection
+        .as_ref()
+        .map(|connection| connection.name.clone())
+        .unwrap_or_else(|| provider.name().to_string());
     let provider_model = provider.model().to_string();
     let session_id = session.as_ref().map(|session| session.id().to_string());
     let history_for_agent = history.clone();
@@ -495,9 +536,9 @@ fn parse_args() -> Result<Options, String> {
 
 fn print_help() {
     println!(
-        "PithGrid TUI\n\
+        "Pith TUI\n\
          \n\
-         usage: pithgrid-tui [--mock] [--yes] [--resume] [--no-session]\n\
+         usage: pith [--mock] [--yes] [--resume] [--no-session]\n\
          \n\
          --mock        offline mock provider (no API key, no network)\n\
          --yes         auto-approve patch_file and exec\n\
@@ -511,7 +552,7 @@ fn print_help() {
               PITHGRID_REPO_MAP_TOKENS (0 disables the repo map)\n\
              PITHGRID_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
-         commands: /new, /sessions, /compact, /help, /models, /thinking, /quit, /q\n\
+         commands: /about, /new, /sessions, /compact, /help, /model, /thinking, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model"
     );
 }

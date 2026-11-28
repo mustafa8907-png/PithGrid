@@ -15,23 +15,28 @@ use crate::{
     providers::{Connection, ProviderKind},
 };
 
-const BORDER: Color = Color::DarkGray;
-const USER: Color = Color::Cyan;
-const ASSISTANT: Color = Color::Green;
-const TOOL: Color = Color::Blue;
-const THINKING: Color = Color::Magenta;
-const WARNING: Color = Color::Yellow;
-const ERROR: Color = Color::Red;
+const BORDER: Color = Color::Rgb(48, 54, 61);
+const TEXT: Color = Color::Rgb(230, 237, 243);
+const USER: Color = Color::Rgb(88, 166, 255);
+const ASSISTANT: Color = Color::Rgb(63, 185, 80);
+const TOOL: Color = Color::Rgb(88, 166, 255);
+const THINKING: Color = Color::Rgb(188, 140, 255);
+const WARNING: Color = Color::Rgb(210, 153, 34);
+const ERROR: Color = Color::Rgb(248, 81, 73);
+
+pub const PRODUCT_NAME: &str = "Pith";
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/new", "Yeni oturum başlat"),
-    ("/sessions", "Kayıtlı oturumları aç"),
-    ("/compact", "Bağlamı sıkıştır"),
-    ("/help", "Yardımı göster"),
-    ("/thinking", "Thinking effort seç"),
-    ("/quit", "Uygulamadan çık"),
-    ("/q", "Uygulamadan çık"),
-    ("/models", "Sağlayıcı ve model seç"),
+    ("/about", "Show version and workspace information"),
+    ("/new", "Start a fresh session"),
+    ("/sessions", "Resume a saved session"),
+    ("/compact", "Compact the conversation"),
+    ("/help", "Show help"),
+    ("/model", "Select a provider and model"),
+    ("/models", "Select a provider and model"),
+    ("/thinking", "Select thinking effort"),
+    ("/quit", "Exit Pith"),
+    ("/q", "Exit Pith"),
 ];
 
 #[derive(Debug, Clone)]
@@ -75,7 +80,19 @@ enum ChatEntry {
 #[derive(Debug, Clone)]
 pub struct ClickTarget {
     pub rect: Rect,
-    pub block_id: String,
+    pub action: ClickAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClickAction {
+    ToggleBlock(String),
+    Command(&'static str),
+    Provider(usize),
+    Model(usize),
+    Session(usize),
+    Thinking(usize),
+    Approval { allowed: bool, auto: bool },
+    CloseOverlay,
 }
 
 #[derive(Debug, Clone)]
@@ -91,27 +108,34 @@ pub struct RenderedChat {
     pub blocks: Vec<BlockRange>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Overlay {
     Models(ModelModal),
     Sessions(SessionsModal),
     Thinking(ThinkingModal),
+    Inspector(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ThinkingModal {
     pub selected: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ModelModal {
     Providers { selected: usize },
+    ProviderName {
+        kind: ProviderKind,
+        input: InputEditor,
+    },
     BaseUrl {
         kind: ProviderKind,
+        name: String,
         input: InputEditor,
     },
     ApiKey {
         kind: ProviderKind,
+        name: String,
         base_url: String,
         input: InputEditor,
         error: Option<String>,
@@ -129,7 +153,7 @@ pub enum ModelModal {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SessionsModal {
     pub ids: Vec<String>,
     pub selected: usize,
@@ -152,6 +176,7 @@ pub enum Action {
 pub struct App {
     pub provider: String,
     pub model: String,
+    pub workspace: String,
     pub repo_map_tokens: usize,
     pub session_id: Option<String>,
     pub thinking_effort: Option<ThinkingEffort>,
@@ -167,6 +192,12 @@ pub struct App {
     pub chat_width: u16,
     pub input: InputEditor,
     pub click_targets: Vec<ClickTarget>,
+    pub inspector_area: Rect,
+    pub modal_area: Rect,
+    pub inspector_scroll: u16,
+    pub inspector_viewport: u16,
+    pub inspector_width: u16,
+    pub inspector_persistent: bool,
     pub animation_frame: u64,
     pub stop_armed: bool,
     stop_deadline: Option<Instant>,
@@ -185,6 +216,7 @@ impl App {
         Self {
             provider: provider.into(),
             model: model.into(),
+            workspace: String::new(),
             repo_map_tokens,
             session_id,
             thinking_effort: None,
@@ -200,6 +232,12 @@ impl App {
             chat_width: 40,
             input: InputEditor::default(),
             click_targets: Vec::new(),
+            inspector_area: Rect::default(),
+            modal_area: Rect::default(),
+            inspector_scroll: 0,
+            inspector_viewport: 1,
+            inspector_width: 40,
+            inspector_persistent: false,
             animation_frame: 0,
             stop_armed: false,
             stop_deadline: None,
@@ -260,6 +298,13 @@ impl App {
                 }
             }
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self
+            .entries
+            .iter()
+            .any(|entry| !matches!(entry, ChatEntry::Notice(_)))
     }
 
     pub fn reset_chat(&mut self) {
@@ -325,11 +370,13 @@ impl App {
                 } else {
                     let id = format!("thinking-{}", self.entries.len());
                     self.entries.push(ChatEntry::Thinking {
-                        id,
+                        id: id.clone(),
                         text,
                         streaming: true,
                         expanded: false,
                     });
+                    self.focused_block = Some(id);
+                    self.inspector_scroll = 0;
                 }
             }
             AgentEvent::ToolCall {
@@ -339,12 +386,14 @@ impl App {
             } => {
                 self.seal_streams();
                 self.entries.push(ChatEntry::Tool(ToolBlock {
-                    id,
+                    id: id.clone(),
                     name,
                     arguments,
                     output: None,
                     expanded: false,
                 }));
+                self.focused_block = Some(id);
+                self.inspector_scroll = 0;
             }
             AgentEvent::ToolResult {
                 id,
@@ -613,6 +662,10 @@ impl App {
         self.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0 }));
     }
 
+    pub fn start_model_fetch(&mut self, connection: Connection) {
+        self.overlay = Some(Overlay::Models(ModelModal::Loading { connection }));
+    }
+
     pub fn open_thinking(&mut self) {
         let selected = match self.thinking_effort {
             None => 0,
@@ -655,16 +708,130 @@ impl App {
         }
     }
 
-    pub fn handle_mouse_click(&mut self, x: u16, y: u16) {
-        if let Some(target) = self
+    pub fn handle_paste(&mut self, text: &str) {
+        if let Some(overlay) = &mut self.overlay {
+            match overlay {
+                Overlay::Models(ModelModal::ProviderName { input, .. }) => {
+                    for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                        input.insert(character);
+                    }
+                }
+                Overlay::Models(ModelModal::BaseUrl { input, .. }) => {
+                    for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                        input.insert(character);
+                    }
+                }
+                Overlay::Models(ModelModal::ApiKey { input, error, .. }) => {
+                    for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                        input.insert(character);
+                    }
+                    *error = None;
+                }
+                Overlay::Models(ModelModal::Models {
+                    manual: true,
+                    manual_input,
+                    error,
+                    ..
+                }) => {
+                    for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                        manual_input.insert(character);
+                    }
+                    *error = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.pending_approval.is_some() {
+            return;
+        }
+        for character in text.chars() {
+            self.input.insert(character);
+        }
+        self.slash_dismissed = false;
+        self.slash_selected = 0;
+    }
+
+    pub fn handle_mouse_click(&mut self, x: u16, y: u16) -> Action {
+        let position = (x, y).into();
+        if self.overlay.is_some() && !self.modal_area.contains(position) {
+            self.overlay = None;
+            return Action::None;
+        }
+        if self.overlay.is_none() && self.slash_menu_visible() && !self.modal_area.contains(position) {
+            self.slash_dismissed = true;
+            return Action::None;
+        }
+        let Some(target) = self
             .click_targets
             .iter()
-            .find(|target| target.rect.contains((x, y).into()))
-        {
-            let id = target.block_id.clone();
-            self.focused_block = Some(id.clone());
-            self.toggle_block(&id);
+            .find(|target| target.rect.contains(position))
+        else {
+            return Action::None;
+        };
+        match target.action.clone() {
+            ClickAction::ToggleBlock(id) => {
+                self.select_block(&id);
+                Action::None
+            }
+            ClickAction::CloseOverlay => {
+                self.overlay = None;
+                Action::None
+            }
+            ClickAction::Command(command) => Action::Submit(command.to_string()),
+            ClickAction::Provider(index) => {
+                if let Some(Overlay::Models(ModelModal::Providers { selected })) =
+                    &mut self.overlay
+                {
+                    *selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
+            ClickAction::Model(index) => {
+                if let Some(Overlay::Models(ModelModal::Models {
+                    selected,
+                    manual: false,
+                    ..
+                })) = &mut self.overlay
+                {
+                    *selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
+            ClickAction::Session(index) => {
+                if let Some(Overlay::Sessions(modal)) = &mut self.overlay {
+                    modal.selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
+            ClickAction::Thinking(index) => {
+                if let Some(Overlay::Thinking(modal)) = &mut self.overlay {
+                    modal.selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
+            ClickAction::Approval { allowed, auto } => {
+                if auto {
+                    self.auto_approve_session = true;
+                }
+                if let Some(request) = self.pending_approval.take() {
+                    return Action::Approve {
+                        id: request.id,
+                        allowed,
+                    };
+                }
+                Action::None
+            }
         }
+    }
+
+    fn activate_overlay(&mut self, code: KeyCode) -> Action {
+        let Some(overlay) = self.overlay.take() else {
+            return Action::None;
+        };
+        let (next, action) = self.handle_overlay(overlay, code, KeyModifiers::NONE);
+        self.overlay = next;
+        action
     }
 
     pub fn scroll_chat(&mut self, delta: i32) {
@@ -687,6 +854,58 @@ impl App {
         } else {
             self.follow_tail = false;
             self.chat_scroll = next as u16;
+        }
+    }
+
+    pub fn scroll_inspector(&mut self, delta: i32) {
+        let total = self.render_inspector(self.inspector_width).len() as u32;
+        let viewport = self.inspector_viewport.max(1) as u32;
+        let maximum = total.saturating_sub(viewport);
+        let current = self.inspector_scroll as u32;
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current.saturating_add(delta as u32).min(maximum)
+        };
+        self.inspector_scroll = next as u16;
+    }
+
+    pub fn scroll_overlay(&mut self, delta: i32) {
+        if self.overlay.is_none() && self.slash_menu_visible() {
+            let count = self.slash_matches().len();
+            if count > 0 {
+                if delta < 0 {
+                    self.slash_selected = self.slash_selected.saturating_sub(delta.unsigned_abs() as usize);
+                } else {
+                    self.slash_selected = (self.slash_selected + delta as usize).min(count - 1);
+                }
+            }
+            return;
+        }
+        if matches!(self.overlay, Some(Overlay::Inspector(_))) {
+            self.scroll_inspector(delta);
+            return;
+        }
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        let step = |selected: &mut usize, len: usize| {
+            if delta < 0 {
+                *selected = selected.saturating_sub(delta.unsigned_abs() as usize);
+            } else {
+                *selected = (*selected + delta as usize).min(len.saturating_sub(1));
+            }
+        };
+        match overlay {
+            Overlay::Models(ModelModal::Providers { selected }) => {
+                step(selected, ProviderKind::ALL.len());
+            }
+            Overlay::Models(ModelModal::Models { models, selected, manual: false, .. }) => {
+                step(selected, models.len());
+            }
+            Overlay::Sessions(modal) => step(&mut modal.selected, modal.ids.len()),
+            Overlay::Thinking(modal) => step(&mut modal.selected, 4),
+            _ => {}
         }
     }
 
@@ -726,34 +945,21 @@ impl App {
             }
             match entry {
                 ChatEntry::User(text) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "you",
-                            Style::default().fg(USER).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(":", Style::default().fg(BORDER)),
-                    ]));
-                    push_prefixed(&mut lines, text, width, "┃ ", Style::default().fg(USER));
-                }
-                ChatEntry::Assistant { text, streaming } => {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "pithgrid",
-                            Style::default()
-                                .fg(ASSISTANT)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            if *streaming { " ..." } else { ":" },
-                            Style::default().fg(BORDER),
-                        ),
-                    ]));
                     push_prefixed(
                         &mut lines,
                         text,
                         width,
-                        "┃ ",
-                        Style::default().fg(ASSISTANT),
+                        "› ",
+                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    );
+                }
+                ChatEntry::Assistant { text, streaming } => {
+                    push_prefixed(
+                        &mut lines,
+                        text,
+                        width,
+                        if *streaming { "◆ " } else { "  " },
+                        Style::default().fg(TEXT),
                     );
                 }
                 ChatEntry::Thinking {
@@ -763,28 +969,38 @@ impl App {
                     expanded,
                 } => {
                     let start = lines.len();
-                    let focused = self.focused_block.as_deref() == Some(id.as_str());
-                    let color = if focused { Color::LightMagenta } else { THINKING };
-                    let title = if *streaming {
-                        format!("[thinking] {}", self.spinner())
+                    let selected = self.focused_block.as_deref() == Some(id.as_str());
+                    let title = if *expanded {
+                        "› thinking [-]".to_string()
+                    } else if *streaming {
+                        format!("› thinking {} [+]", self.spinner())
                     } else {
-                        "[thinking]".to_string()
+                        "› thinking [+]".to_string()
                     };
-                    lines.push(border_line(width, &title, '┌', '┐', color));
+                    lines.push(Line::from(Span::styled(
+                        title,
+                        line_style(selected, THINKING),
+                    )));
                     if *expanded {
-                        for line in hard_wrap(text, width.saturating_sub(4).max(1)) {
-                            push_box_line(&mut lines, &line, width, Style::default().fg(color));
+                        for line in hard_wrap(text, width.saturating_sub(2).max(1)) {
+                            push_prefixed(
+                                &mut lines,
+                                &line,
+                                width,
+                                "  ",
+                                Style::default().fg(THINKING),
+                            );
                         }
                     } else {
                         let preview = text.lines().next().unwrap_or("");
-                        push_box_line(
+                        push_prefixed(
                             &mut lines,
-                            &format!("{preview}  [click/Ctrl+t to expand]"),
+                            &format!("{preview} …"),
                             width,
-                            Style::default().fg(color),
+                            "  ",
+                            Style::default().fg(BORDER),
                         );
                     }
-                    lines.push(border_line(width, "", '└', '┘', color));
                     blocks.push(BlockRange {
                         id: id.clone(),
                         start,
@@ -793,7 +1009,8 @@ impl App {
                 }
                 ChatEntry::Tool(tool) => {
                     let start = lines.len();
-                    render_tool(&mut lines, tool, width, self.focused_block.as_deref());
+                    let selected = self.focused_block.as_deref() == Some(tool.id.as_str());
+                    render_tool_compact(&mut lines, tool, width, selected);
                     blocks.push(BlockRange {
                         id: tool.id.clone(),
                         start,
@@ -830,6 +1047,37 @@ impl App {
         RenderedChat { lines, blocks }
     }
 
+    pub fn render_inspector(&self, width: u16) -> Vec<Line<'static>> {
+        let width = width.max(20) as usize;
+        let Some(id) = &self.focused_block else {
+            return vec![
+                Line::from(Span::styled("Inspector", Style::default().fg(TOOL).add_modifier(Modifier::BOLD))),
+                Line::from(""),
+                Line::from(Span::styled("Select a tool or thinking chip.", Style::default().fg(BORDER))),
+            ];
+        };
+        let mut lines = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                ChatEntry::Thinking { id: block_id, text, .. } if block_id == id => {
+                    lines.push(border_line(width, "thinking", '┌', '┐', THINKING));
+                    for line in hard_wrap(text, width.saturating_sub(4).max(1)) {
+                        push_box_line(&mut lines, &line, width, Style::default().fg(THINKING));
+                    }
+                    lines.push(border_line(width, "", '└', '┘', THINKING));
+                    return lines;
+                }
+                ChatEntry::Tool(tool) if &tool.id == id => {
+                    render_tool_detail(&mut lines, tool, width);
+                    return lines;
+                }
+                _ => {}
+            }
+        }
+        lines.push(Line::from(Span::styled("Selection no longer available.", Style::default().fg(BORDER))));
+        lines
+    }
+
     fn handle_overlay(
         &mut self,
         overlay: Overlay,
@@ -837,6 +1085,18 @@ impl App {
         modifiers: KeyModifiers,
     ) -> (Option<Overlay>, Action) {
         match overlay {
+            Overlay::Inspector(id) => match code {
+                KeyCode::Up | KeyCode::PageUp => {
+                    self.scroll_inspector(-3);
+                    (Some(Overlay::Inspector(id)), Action::None)
+                }
+                KeyCode::Down | KeyCode::PageDown => {
+                    self.scroll_inspector(3);
+                    (Some(Overlay::Inspector(id)), Action::None)
+                }
+                KeyCode::Esc => (None, Action::None),
+                _ => (Some(Overlay::Inspector(id)), Action::None),
+            },
             Overlay::Sessions(mut modal) => {
                 match code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
@@ -875,6 +1135,40 @@ impl App {
         }
     }
 
+    fn edit_form_input(input: &mut InputEditor, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char(character) => {
+                input.insert(character);
+                true
+            }
+            KeyCode::Backspace => {
+                input.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                input.delete();
+                true
+            }
+            KeyCode::Left => {
+                input.move_left();
+                true
+            }
+            KeyCode::Right => {
+                input.move_right();
+                true
+            }
+            KeyCode::Home => {
+                input.home();
+                true
+            }
+            KeyCode::End => {
+                input.end();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_model_modal(
         &mut self,
         modal: ModelModal,
@@ -892,9 +1186,9 @@ impl App {
                         let kind = ProviderKind::ALL[selected];
                         if kind.needs_base_url() {
                             return (
-                                Some(Overlay::Models(ModelModal::BaseUrl {
+                                Some(Overlay::Models(ModelModal::ProviderName {
                                     kind,
-                                    input: InputEditor::from_text(kind.default_base_url()),
+                                    input: InputEditor::default(),
                                 })),
                                 Action::None,
                             );
@@ -902,6 +1196,7 @@ impl App {
                         return (
                             Some(Overlay::Models(ModelModal::ApiKey {
                                 kind,
+                                name: kind.label().to_string(),
                                 base_url: kind.default_base_url().to_string(),
                                 input: InputEditor::default(),
                                 error: None,
@@ -917,110 +1212,148 @@ impl App {
                     Action::None,
                 )
             }
-            ModelModal::BaseUrl { kind, mut input } => match code {
-                KeyCode::Char(character) => {
-                    input.insert(character);
-                    (Some(Overlay::Models(ModelModal::BaseUrl { kind, input })), Action::None)
+            ModelModal::ProviderName { kind, mut input } => {
+                if Self::edit_form_input(&mut input, code) {
+                    return (Some(Overlay::Models(ModelModal::ProviderName { kind, input })), Action::None);
                 }
-                KeyCode::Backspace => {
-                    input.backspace();
-                    (Some(Overlay::Models(ModelModal::BaseUrl { kind, input })), Action::None)
-                }
-                KeyCode::Enter => {
-                    let base_url = input.text().trim().to_string();
-                    if base_url.is_empty() {
-                        return (Some(Overlay::Models(ModelModal::BaseUrl { kind, input })), Action::None);
+                match code {
+                    KeyCode::Enter => {
+                        let name = input.text().trim().to_string();
+                        if name.is_empty() {
+                            return (Some(Overlay::Models(ModelModal::ProviderName { kind, input })), Action::None);
+                        }
+                        (
+                            Some(Overlay::Models(ModelModal::BaseUrl {
+                                kind,
+                                name,
+                                input: InputEditor::from_text(kind.default_base_url()),
+                            })),
+                            Action::None,
+                        )
                     }
-                    (
-                        Some(Overlay::Models(ModelModal::ApiKey {
+                    KeyCode::Esc => (
+                        Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                        Action::None,
+                    ),
+                    _ => (Some(Overlay::Models(ModelModal::ProviderName { kind, input })), Action::None),
+                }
+            }
+            ModelModal::BaseUrl { kind, name, mut input } => {
+                if Self::edit_form_input(&mut input, code) {
+                    return (Some(Overlay::Models(ModelModal::BaseUrl { kind, name, input })), Action::None);
+                }
+                match code {
+                    KeyCode::Enter => {
+                        let base_url = input.text().trim().to_string();
+                        if base_url.is_empty() {
+                            return (Some(Overlay::Models(ModelModal::BaseUrl { kind, name, input })), Action::None);
+                        }
+                        (
+                            Some(Overlay::Models(ModelModal::ApiKey {
+                                kind,
+                                name,
+                                base_url,
+                                input: InputEditor::default(),
+                                error: None,
+                            })),
+                            Action::None,
+                        )
+                    }
+                    KeyCode::Esc => (
+                        Some(Overlay::Models(ModelModal::ProviderName {
                             kind,
-                            base_url,
-                            input: InputEditor::default(),
-                            error: None,
+                            input: InputEditor::from_text(name),
                         })),
                         Action::None,
-                    )
+                    ),
+                    _ => (Some(Overlay::Models(ModelModal::BaseUrl { kind, name, input })), Action::None),
                 }
-                KeyCode::Esc => (
-                    Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
-                    Action::None,
-                ),
-                _ => (Some(Overlay::Models(ModelModal::BaseUrl { kind, input })), Action::None),
-            },
+            }
             ModelModal::ApiKey {
                 kind,
+                name,
                 base_url,
                 mut input,
                 error: _,
-            } => match code {
-                KeyCode::Char(character) => {
-                    input.insert(character);
-                    (
+            } => {
+                if Self::edit_form_input(&mut input, code) {
+                    return (
                         Some(Overlay::Models(ModelModal::ApiKey {
                             kind,
+                            name,
                             base_url,
                             input,
                             error: None,
                         })),
                         Action::None,
-                    )
+                    );
                 }
-                KeyCode::Backspace => {
-                    input.backspace();
-                    (
-                        Some(Overlay::Models(ModelModal::ApiKey {
+                match code {
+                    KeyCode::Enter => {
+                        let api_key = input.text().trim().to_string();
+                        if api_key.is_empty() && kind != ProviderKind::OpenAiCompat {
+                            return (
+                                Some(Overlay::Models(ModelModal::ApiKey {
+                                    kind,
+                                    name,
+                                    base_url,
+                                    input,
+                                    error: Some("API key is required".into()),
+                                })),
+                                Action::None,
+                            );
+                        }
+                        let connection = Connection {
                             kind,
+                            name,
+                            api_key,
                             base_url,
-                            input,
-                            error: None,
-                        })),
-                        Action::None,
-                    )
-                }
-                KeyCode::Enter => {
-                    let api_key = input.text().trim().to_string();
-                    if api_key.is_empty() && kind != ProviderKind::OpenAiCompat {
-                        return (
-                            Some(Overlay::Models(ModelModal::ApiKey {
-                                kind,
-                                base_url,
-                                input,
-                                error: Some("API key gerekli".into()),
+                            model: kind.default_model().to_string(),
+                            thinking_effort: None,
+                        };
+                        (
+                            Some(Overlay::Models(ModelModal::Loading {
+                                connection: connection.clone(),
                             })),
-                            Action::None,
-                        );
+                            Action::FetchModels(connection),
+                        )
                     }
-                    let connection = Connection {
-                        kind,
-                        api_key,
-                        base_url,
-                        model: kind.default_model().to_string(),
-                        thinking_effort: None,
-                    };
-                    (
-                        Some(Overlay::Models(ModelModal::Loading {
-                            connection: connection.clone(),
+                    KeyCode::Esc => {
+                        if kind.needs_base_url() {
+                            (
+                                Some(Overlay::Models(ModelModal::BaseUrl {
+                                    kind,
+                                    name,
+                                    input: InputEditor::from_text(base_url),
+                                })),
+                                Action::None,
+                            )
+                        } else {
+                            (
+                                Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                                Action::None,
+                            )
+                        }
+                    }
+                    _ => (
+                        Some(Overlay::Models(ModelModal::ApiKey {
+                            kind,
+                            name,
+                            base_url,
+                            input,
+                            error: None,
                         })),
-                        Action::FetchModels(connection),
-                    )
+                        Action::None,
+                    ),
                 }
+            }
+            ModelModal::Loading { connection } => match code {
                 KeyCode::Esc => (
                     Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
                     Action::None,
                 ),
-                _ => (
-                    Some(Overlay::Models(ModelModal::ApiKey {
-                        kind,
-                        base_url,
-                        input,
-                        error: None,
-                    })),
-                    Action::None,
-                ),
+                _ => (Some(Overlay::Models(ModelModal::Loading { connection })), Action::None),
             },
-            ModelModal::Loading { connection } => {
-                (Some(Overlay::Models(ModelModal::Loading { connection })), Action::None)
-            }
             ModelModal::Models {
                 connection,
                 models,
@@ -1030,35 +1363,20 @@ impl App {
                 error,
             } => {
                 if manual {
+                    if Self::edit_form_input(&mut manual_input, code) {
+                        return (
+                            Some(Overlay::Models(ModelModal::Models {
+                                connection,
+                                models,
+                                selected,
+                                manual: true,
+                                manual_input,
+                                error: None,
+                            })),
+                            Action::None,
+                        );
+                    }
                     return match code {
-                        KeyCode::Char(character) => {
-                            manual_input.insert(character);
-                            (
-                                Some(Overlay::Models(ModelModal::Models {
-                                    connection,
-                                    models,
-                                    selected,
-                                    manual: true,
-                                    manual_input,
-                                    error: None,
-                                })),
-                                Action::None,
-                            )
-                        }
-                        KeyCode::Backspace => {
-                            manual_input.backspace();
-                            (
-                                Some(Overlay::Models(ModelModal::Models {
-                                    connection,
-                                    models,
-                                    selected,
-                                    manual: true,
-                                    manual_input,
-                                    error: None,
-                                })),
-                                Action::None,
-                            )
-                        }
                         KeyCode::Enter => {
                             let model = manual_input.text().trim().to_string();
                             if model.is_empty() {
@@ -1069,7 +1387,7 @@ impl App {
                                         selected,
                                         manual: true,
                                         manual_input,
-                                        error: Some("model adı gerekli".into()),
+                                        error: Some("Model name is required".into()),
                                     })),
                                     Action::None,
                                 );
@@ -1106,6 +1424,12 @@ impl App {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => {
                         selected = (selected + 1).min(models.len().saturating_sub(1));
+                    }
+                    KeyCode::Char('p' | 'P') => {
+                        return (
+                            Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                            Action::None,
+                        );
                     }
                     KeyCode::Char('m' | 'M') => {
                         return (
@@ -1188,17 +1512,24 @@ impl App {
             .collect()
     }
 
-    fn toggle_block(&mut self, id: &str) {
+    fn select_block(&mut self, id: &str) {
+        self.focused_block = Some(id.to_string());
         for entry in &mut self.entries {
-            match entry {
-                ChatEntry::Thinking {
-                    id: block_id,
-                    expanded,
-                    ..
-                } if block_id == id => *expanded = !*expanded,
-                ChatEntry::Tool(tool) if tool.id == id => tool.expanded = !tool.expanded,
-                _ => {}
+            if let ChatEntry::Thinking {
+                id: block_id,
+                expanded,
+                ..
+            } = entry
+            {
+                if block_id.as_str() == id {
+                    *expanded = !*expanded;
+                    return;
+                }
             }
+        }
+        self.inspector_scroll = 0;
+        if !self.inspector_persistent {
+            self.overlay = Some(Overlay::Inspector(id.to_string()));
         }
     }
 
@@ -1216,19 +1547,19 @@ impl App {
             None if delta < 0 => ids.len() - 1,
             None => 0,
         };
-        self.focused_block = Some(ids[next].clone());
+        let id = ids[next].clone();
+        self.select_block(&id);
     }
 
     fn toggle_last_block(&mut self) {
         if let Some(id) = self.block_ids().pop() {
-            self.focused_block = Some(id.clone());
-            self.toggle_block(&id);
+            self.select_block(&id);
         }
     }
 
     fn toggle_focused_block(&mut self) {
         if let Some(id) = self.focused_block.clone() {
-            self.toggle_block(&id);
+            self.select_block(&id);
         }
     }
 }
@@ -1277,6 +1608,176 @@ fn string_argument<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
     arguments.get(key).and_then(Value::as_str)
 }
 
+fn render_tool_detail(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize) {
+    let mut detail = tool.clone();
+    detail.expanded = true;
+    render_tool(lines, &detail, width, None);
+}
+
+fn line_style(selected: bool, color: Color) -> Style {
+    if selected {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(color)
+    }
+}
+
+fn render_tool_compact(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolBlock,
+    width: usize,
+    selected: bool,
+) {
+    let indent = "  ";
+    let content_width = width.saturating_sub(indent.width()).max(1);
+    match tool.name.as_str() {
+        "read_lines" => {
+            let path = string_argument(&tool.arguments, "path").unwrap_or("?");
+            let start = tool.arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
+            let end = tool.arguments.get("end").and_then(Value::as_u64).unwrap_or(start);
+            lines.push(Line::from(Span::styled(
+                format!("› read_lines {path}:{start}-{end}"),
+                line_style(selected, TOOL),
+            )));
+            if let Some(output) = &tool.output {
+                if output.text.starts_with("[Pruned:") {
+                    push_prefixed(lines, &output.text, width, indent, Style::default().fg(WARNING));
+                } else {
+                    let numbered: Vec<String> = output
+                        .text
+                        .lines()
+                        .enumerate()
+                        .map(|(index, line)| format!("{:>4} {line}", start + index as u64))
+                        .collect();
+                    for source in numbered.iter().take(4) {
+                        for wrapped in hard_wrap(source, content_width) {
+                            push_prefixed(lines, &wrapped, width, indent, Style::default().fg(ASSISTANT));
+                        }
+                    }
+                    if numbered.len() > 4 {
+                        push_prefixed(
+                            lines,
+                            &format!("… {} more lines", numbered.len() - 4),
+                            width,
+                            indent,
+                            Style::default().fg(BORDER),
+                        );
+                    }
+                }
+            }
+        }
+        "patch_file" => {
+            let path = string_argument(&tool.arguments, "path").unwrap_or("?");
+            lines.push(Line::from(Span::styled(
+                format!("› patch_file {path}"),
+                line_style(selected, TOOL),
+            )));
+            let search = string_argument(&tool.arguments, "search");
+            let replace = string_argument(&tool.arguments, "replace");
+            if let (Some(search), Some(replace)) = (search, replace) {
+                let mut diff: Vec<(String, Color)> = search
+                    .lines()
+                    .map(|line| (format!("- {line}"), ERROR))
+                    .collect();
+                diff.extend(replace.lines().map(|line| (format!("+ {line}"), ASSISTANT)));
+                for (line, color) in diff.iter().take(6) {
+                    for wrapped in hard_wrap(line, content_width) {
+                        push_prefixed(lines, &wrapped, width, indent, Style::default().fg(*color));
+                    }
+                }
+                if diff.len() > 6 {
+                    push_prefixed(
+                        lines,
+                        &format!("… {} more diff lines", diff.len() - 6),
+                        width,
+                        indent,
+                        Style::default().fg(BORDER),
+                    );
+                }
+            }
+            push_compact_status(lines, tool, width, indent);
+        }
+        "exec" => {
+            lines.push(Line::from(Span::styled(
+                "› exec",
+                line_style(selected, TOOL),
+            )));
+            let command = string_argument(&tool.arguments, "cmd")
+                .or_else(|| string_argument(&tool.arguments, "command"))
+                .unwrap_or("?");
+            push_prefixed(lines, &format!("$ {command}"), width, indent, Style::default().fg(USER));
+            push_compact_output(lines, tool, width, indent, 2);
+            push_compact_status(lines, tool, width, indent);
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                format!("› {}", tool.name),
+                line_style(selected, TOOL),
+            )));
+            push_prefixed(
+                lines,
+                &tool_summary(&tool.name, &tool.arguments),
+                width,
+                indent,
+                Style::default().fg(BORDER),
+            );
+            push_compact_output(lines, tool, width, indent, 2);
+            push_compact_status(lines, tool, width, indent);
+        }
+    }
+}
+
+fn push_compact_output(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolBlock,
+    width: usize,
+    indent: &str,
+    limit: usize,
+) {
+    let Some(output) = &tool.output else {
+        return;
+    };
+    if output.text.starts_with("[Pruned:") {
+        push_prefixed(lines, &output.text, width, indent, Style::default().fg(WARNING));
+        return;
+    }
+    let color = if output.is_error { ERROR } else { ASSISTANT };
+    let content_width = width.saturating_sub(indent.width()).max(1);
+    let wrapped = hard_wrap(&output.text, content_width);
+    for line in wrapped.iter().take(limit) {
+        push_prefixed(lines, line, width, indent, Style::default().fg(color));
+    }
+    if wrapped.len() > limit {
+        push_prefixed(
+            lines,
+            &format!("… {} more output lines", wrapped.len() - limit),
+            width,
+            indent,
+            Style::default().fg(BORDER),
+        );
+    }
+}
+
+fn push_compact_status(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolBlock,
+    width: usize,
+    indent: &str,
+) {
+    let Some(output) = &tool.output else {
+        return;
+    };
+    if output.text.starts_with("[Pruned:") {
+        return;
+    }
+    let (label, color) = if output.is_error {
+        ("error", ERROR)
+    } else {
+        ("ok", ASSISTANT)
+    };
+    push_prefixed(lines, label, width, indent, Style::default().fg(color));
+}
+
 fn render_tool(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolBlock,
@@ -1284,69 +1785,164 @@ fn render_tool(
     focused: Option<&str>,
 ) {
     let color = if focused == Some(tool.id.as_str()) {
-        Color::LightBlue
+        Color::Rgb(121, 192, 255)
     } else {
         TOOL
     };
+    match tool.name.as_str() {
+        "read_lines" => render_read_tool(lines, tool, width, color),
+        "patch_file" => render_patch_tool(lines, tool, width, color),
+        "exec" => render_exec_tool(lines, tool, width, color),
+        _ => render_generic_tool(lines, tool, width, color),
+    }
+}
+
+fn render_read_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
+    let path = string_argument(&tool.arguments, "path").unwrap_or("?");
+    let start = tool.arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
+    let end = tool.arguments.get("end").and_then(Value::as_u64).unwrap_or(start);
+    let title = format!("read_lines {path}:{start}-{end}");
+    lines.push(border_line(width, &title, '┌', '┐', color));
+    if let Some(output) = &tool.output {
+        if output.text.starts_with("[Pruned:") {
+            push_box_line(lines, &output.text, width, Style::default().fg(WARNING));
+        } else {
+            let numbered: Vec<String> = output
+                .text
+                .lines()
+                .enumerate()
+                .map(|(index, line)| format!("{:>4} {line}", start + index as u64))
+                .collect();
+            let limit = if tool.expanded { 500 } else { 3 };
+            for source in numbered.iter().take(limit) {
+                for wrapped in hard_wrap(source, width.saturating_sub(4).max(1)) {
+                    push_box_line(lines, &wrapped, width, Style::default().fg(ASSISTANT));
+                }
+            }
+            if numbered.len() > limit {
+                push_box_line(
+                    lines,
+                    &format!("… {} more lines", numbered.len() - limit),
+                    width,
+                    Style::default().fg(BORDER),
+                );
+            }
+        }
+    } else {
+        push_box_line(lines, "reading…", width, Style::default().fg(BORDER));
+    }
+    lines.push(border_line(width, "", '└', '┘', color));
+}
+
+fn render_patch_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
+    let path = string_argument(&tool.arguments, "path").unwrap_or("?");
+    let title = format!("patch_file {path}");
+    lines.push(border_line(width, &title, '┌', '┐', color));
+    let search = string_argument(&tool.arguments, "search")
+        .or_else(|| string_argument(&tool.arguments, "old_text"));
+    let replace = string_argument(&tool.arguments, "replace")
+        .or_else(|| string_argument(&tool.arguments, "new_text"));
+    let limit = if tool.expanded { 500 } else { 8 };
+    match (search, replace) {
+        (Some(search), Some(replace)) => {
+            let mut diff: Vec<(String, Color)> = search
+                .lines()
+                .map(|line| (format!("- {line}"), ERROR))
+                .collect();
+            diff.extend(replace.lines().map(|line| (format!("+ {line}"), ASSISTANT)));
+            for (line, line_color) in diff.iter().take(limit) {
+                for wrapped in hard_wrap(line, width.saturating_sub(4).max(1)) {
+                    push_box_line(lines, &wrapped, width, Style::default().fg(*line_color));
+                }
+            }
+            if diff.len() > limit {
+                push_box_line(
+                    lines,
+                    &format!("… {} more diff lines", diff.len() - limit),
+                    width,
+                    Style::default().fg(BORDER),
+                );
+            }
+        }
+        _ => {
+            if let Ok(pretty) = serde_json::to_string_pretty(&tool.arguments) {
+                for line in hard_wrap(&pretty, width.saturating_sub(4).max(1)).iter().take(limit) {
+                    push_box_line(lines, line, width, Style::default().fg(BORDER));
+                }
+            }
+        }
+    }
+    push_tool_status(lines, tool, width);
+    lines.push(border_line(width, "", '└', '┘', color));
+}
+
+fn render_exec_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
+    lines.push(border_line(width, "exec", '┌', '┐', color));
+    let command = string_argument(&tool.arguments, "cmd")
+        .or_else(|| string_argument(&tool.arguments, "command"))
+        .unwrap_or("?");
+    for line in hard_wrap(&format!("$ {command}"), width.saturating_sub(4).max(1)) {
+        push_box_line(lines, &line, width, Style::default().fg(USER));
+    }
+    push_tool_output(lines, tool, width, if tool.expanded { 500 } else { 2 });
+    push_tool_status(lines, tool, width);
+    lines.push(border_line(width, "", '└', '┘', color));
+}
+
+fn render_generic_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
     lines.push(border_line(width, &tool.name, '┌', '┐', color));
     let summary = tool_summary(&tool.name, &tool.arguments);
     for line in hard_wrap(&summary, width.saturating_sub(4).max(1)) {
         push_box_line(lines, &line, width, Style::default().fg(BORDER));
     }
-
     if tool.expanded {
         if let Ok(pretty) = serde_json::to_string_pretty(&tool.arguments) {
-            push_box_line(lines, "arguments", width, Style::default().fg(TOOL));
             for line in hard_wrap(&pretty, width.saturating_sub(4).max(1)).iter().take(40) {
                 push_box_line(lines, line, width, Style::default().fg(BORDER));
             }
         }
     }
+    push_tool_output(lines, tool, width, if tool.expanded { 500 } else { 2 });
+    push_tool_status(lines, tool, width);
+    lines.push(border_line(width, "", '└', '┘', color));
+}
 
-    if let Some(output) = &tool.output {
-        let pruned = output.text.starts_with("[Pruned:");
-        let output_color = if pruned {
-            WARNING
-        } else if output.is_error {
-            ERROR
-        } else {
-            ASSISTANT
-        };
-        let prefix = if pruned {
-            ""
-        } else if output.is_error {
-            "[err] "
-        } else {
-            "[ok] "
-        };
-        let content_width = width
-            .saturating_sub(4)
-            .saturating_sub(prefix.width())
-            .max(1);
-        let wrapped = hard_wrap(&output.text, content_width);
-        let limit = if tool.expanded { 80 } else { 2 };
-        for line in wrapped.iter().take(limit) {
-            let content = format!("{prefix}{line}");
-            push_box_line(lines, &content, width, Style::default().fg(output_color));
-        }
-        if wrapped.len() > limit {
-            push_box_line(
-                lines,
-                "... output truncated",
-                width,
-                Style::default().fg(BORDER),
-            );
-        }
+fn push_tool_output(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, limit: usize) {
+    let Some(output) = &tool.output else {
+        return;
+    };
+    if output.text.starts_with("[Pruned:") {
+        push_box_line(lines, &output.text, width, Style::default().fg(WARNING));
+        return;
     }
-    if !tool.expanded {
+    let color = if output.is_error { ERROR } else { ASSISTANT };
+    let wrapped = hard_wrap(&output.text, width.saturating_sub(4).max(1));
+    for line in wrapped.iter().take(limit) {
+        push_box_line(lines, line, width, Style::default().fg(color));
+    }
+    if wrapped.len() > limit {
         push_box_line(
             lines,
-            "[click/Ctrl+t to expand]",
+            &format!("… {} more output lines", wrapped.len() - limit),
             width,
             Style::default().fg(BORDER),
         );
     }
-    lines.push(border_line(width, "", '└', '┘', color));
+}
+
+fn push_tool_status(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize) {
+    let Some(output) = &tool.output else {
+        return;
+    };
+    if output.text.starts_with("[Pruned:") {
+        return;
+    }
+    let (label, color) = if output.is_error {
+        ("[err]", ERROR)
+    } else {
+        ("[ok]", ASSISTANT)
+    };
+    push_box_line(lines, label, width, Style::default().fg(color));
 }
 
 fn tool_summary(name: &str, arguments: &Value) -> String {
@@ -1494,9 +2090,73 @@ mod tests {
         app.handle_event(AgentEvent::Thinking("ning".into()));
         app.handle_event(AgentEvent::TokenStream("answer".into()));
         let rendered = render_text(&app, 80);
-        assert!(rendered.contains("[thinking]"));
+        assert!(rendered.contains("› thinking"));
         assert!(rendered.contains("planning"));
         assert!(rendered.contains("answer"));
+        app.focused_block = Some("thinking-0".into());
+        assert!(render_inspector_text(&app, 80).contains("planning"));
+    }
+
+    #[test]
+    fn openai_compatible_asks_provider_name_first() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_models();
+        for _ in 0..3 {
+            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::ProviderName { kind: ProviderKind::OpenAiCompat, .. }))
+        ));
+        for character in "Local".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::BaseUrl { ref name, .. })) if name == "Local"
+        ));
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::ApiKey { ref name, .. })) if name == "Local"
+        ));
+    }
+
+    #[test]
+    fn thinking_click_expands_inline_without_modal() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::Thinking("plan".into()));
+        app.click_targets.push(ClickTarget {
+            rect: Rect { x: 0, y: 0, width: 20, height: 2 },
+            action: ClickAction::ToggleBlock("thinking-0".into()),
+        });
+        app.handle_mouse_click(1, 0);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.focused_block.as_deref(), Some("thinking-0"));
+        let rendered = render_text(&app, 80);
+        assert!(rendered.contains("[-]"));
+        assert!(rendered.contains("plan"));
+    }
+
+    #[test]
+    fn paste_targets_active_modal_form() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.overlay = Some(Overlay::Models(ModelModal::ApiKey {
+            kind: ProviderKind::ChatGpt,
+            name: ProviderKind::ChatGpt.label().into(),
+            base_url: ProviderKind::ChatGpt.default_base_url().into(),
+            input: InputEditor::default(),
+            error: Some("old".into()),
+        }));
+        app.handle_paste("sk-test\n");
+        assert!(app.input.is_empty());
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::ApiKey { ref input, error: None, .. }))
+                if input.text() == "sk-test"
+        ));
     }
 
     #[test]
@@ -1560,6 +2220,112 @@ mod tests {
     }
 
     #[test]
+    fn read_tool_shows_numbered_file_lines() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::ToolCall {
+            id: "read-1".into(),
+            name: "read_lines".into(),
+            arguments: json!({"path": "src/main.rs", "start": 2, "end": 3}),
+        });
+        app.handle_event(AgentEvent::ToolResult {
+            id: "read-1".into(),
+            name: "read_lines".into(),
+            output: "fn main() {}\nprintln!(\"hi\");".into(),
+            is_error: false,
+        });
+        let chat = render_text(&app, 80);
+        assert!(chat.contains("› read_lines src/main.rs:2-3"));
+        let inspector = render_inspector_text(&app, 80);
+        assert!(inspector.contains("read_lines src/main.rs:2-3"));
+        assert!(inspector.contains("   2 fn main() {}"));
+        assert!(inspector.contains("   3 println!(\"hi\");"));
+    }
+
+    #[test]
+    fn patch_tool_shows_diff_without_expansion() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::ToolCall {
+            id: "patch-1".into(),
+            name: "patch_file".into(),
+            arguments: json!({"path": "a.txt", "search": "old", "replace": "new"}),
+        });
+        let chat = render_text(&app, 80);
+        assert!(chat.contains("› patch_file a.txt"));
+        let inspector = render_inspector_text(&app, 80);
+        assert!(inspector.contains("patch_file a.txt"));
+        assert!(inspector.contains("- old"));
+        assert!(inspector.contains("+ new"));
+    }
+
+    #[test]
+    fn mouse_click_runs_command_target() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.click_targets.push(ClickTarget {
+            rect: Rect { x: 2, y: 3, width: 10, height: 1 },
+            action: ClickAction::Command("/models"),
+        });
+        assert_eq!(
+            app.handle_mouse_click(4, 3),
+            Action::Submit("/models".into())
+        );
+    }
+
+    #[test]
+    fn tool_chip_click_opens_inspector_on_narrow_layout() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.inspector_persistent = false;
+        app.handle_event(AgentEvent::ToolCall {
+            id: "read-1".into(),
+            name: "read_lines".into(),
+            arguments: json!({"path": "a.rs", "start": 1, "end": 2}),
+        });
+        app.click_targets.push(ClickTarget {
+            rect: Rect { x: 0, y: 0, width: 20, height: 1 },
+            action: ClickAction::ToggleBlock("read-1".into()),
+        });
+        app.handle_mouse_click(2, 0);
+        assert!(matches!(app.overlay, Some(Overlay::Inspector(ref id)) if id == "read-1"));
+    }
+
+    #[test]
+    fn tool_chip_click_selects_persistent_inspector() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.inspector_persistent = true;
+        app.handle_event(AgentEvent::ToolCall {
+            id: "read-1".into(),
+            name: "read_lines".into(),
+            arguments: json!({"path": "a.rs", "start": 1, "end": 2}),
+        });
+        app.click_targets.push(ClickTarget {
+            rect: Rect { x: 0, y: 0, width: 20, height: 1 },
+            action: ClickAction::ToggleBlock("read-1".into()),
+        });
+        app.handle_mouse_click(2, 0);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.focused_block.as_deref(), Some("read-1"));
+    }
+
+    #[test]
+    fn finished_model_fetch_displays_provider_models() {
+        let mut app = App::new("mock", "mock", 0, None);
+        let connection = Connection {
+            kind: ProviderKind::ChatGpt,
+            name: ProviderKind::ChatGpt.label().into(),
+            api_key: "key".into(),
+            base_url: ProviderKind::ChatGpt.default_base_url().into(),
+            model: "gpt-4o-mini".into(),
+            thinking_effort: None,
+        };
+        app.start_model_fetch(connection);
+        app.finish_model_fetch(Ok(vec!["gpt-4o".into(), "gpt-4o-mini".into()]));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Models { ref models, .. }))
+                if models.len() == 2
+        ));
+    }
+
+    #[test]
     fn approval_preview_shows_patch_diff_and_exec_command() {
         let patch = ApprovalRequest {
             id: "1".into(),
@@ -1592,6 +2358,19 @@ mod tests {
 
     fn render_text(app: &App, width: u16) -> String {
         app.chat_lines(width)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn render_inspector_text(app: &App, width: u16) -> String {
+        app.render_inspector(width)
             .iter()
             .map(|line| {
                 line.spans

@@ -1,13 +1,13 @@
 [package]
 name = "pithgrid-tui"
-description = "Ratatui terminal client for pithgrid-core"
+description = "Pith terminal client for pithgrid-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "pithgrid-tui"
+name = "pith"
 path = "src/main.rs"
 
 [dependencies]

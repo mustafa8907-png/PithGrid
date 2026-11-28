@@ -14,7 +14,8 @@ impl TerminalGuard {
             execute!(
                 io::stdout(),
                 crossterm::terminal::EnterAlternateScreen,
-                crossterm::event::EnableMouseCapture
+                crossterm::event::EnableMouseCapture,
+                crossterm::event::EnableBracketedPaste
             )?;
             Ok(())
         })();
@@ -42,7 +43,11 @@ pub fn install_panic_hook() {
 
 pub fn restore_terminal() -> io::Result<()> {
     let mut stdout: Stdout = io::stdout();
-    let _ = execute!(stdout, crossterm::event::DisableMouseCapture);
+    let _ = execute!(
+        stdout,
+        crossterm::event::DisableMouseCapture,
+        crossterm::event::DisableBracketedPaste
+    );
     let _ = execute!(
         stdout,
         crossterm::terminal::LeaveAlternateScreen,
