@@ -156,11 +156,44 @@ impl Connection {
         Ok(())
     }
 
+    fn normalized_base_url(&self) -> String {
+        let mut base = self.base_url.trim().trim_end_matches('/').to_string();
+        match self.kind {
+            ProviderKind::Claude => {
+                if let Some(value) = base.strip_suffix("/v1/messages") {
+                    base = value.to_string();
+                } else if let Some(value) = base.strip_suffix("/messages") {
+                    base = value.to_string();
+                }
+            }
+            ProviderKind::Gemini => {
+                if let Some(index) = base.find("/models/") {
+                    base.truncate(index);
+                }
+            }
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
+                if let Some(value) = base.strip_suffix("/chat/completions") {
+                    base = value.to_string();
+                } else if let Some(value) = base.strip_suffix("/models") {
+                    base = value.to_string();
+                }
+                let root = reqwest::Url::parse(&base)
+                    .ok()
+                    .map(|url| url.path().trim_end_matches('/').to_string())
+                    .unwrap_or_default();
+                if root.is_empty() {
+                    base.push_str("/v1");
+                }
+            }
+        }
+        base
+    }
+
     pub fn provider(&self) -> Result<Arc<dyn LlmProvider>, String> {
         match self.kind {
             ProviderKind::Claude => {
                 let config = AnthropicConfig {
-                    base_url: self.base_url.clone(),
+                    base_url: self.normalized_base_url(),
                     api_key: non_empty(&self.api_key),
                     model: self.model.clone(),
                     thinking_effort: self.thinking_effort,
@@ -172,10 +205,11 @@ impl Connection {
             }
             ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
                 let config = OpenAiConfig {
-                    base_url: self.base_url.clone(),
+                    base_url: self.normalized_base_url(),
                     api_key: non_empty(&self.api_key),
                     model: self.model.clone(),
                     thinking_effort: self.thinking_effort,
+                    include_usage: self.kind == ProviderKind::ChatGpt,
                     ..OpenAiConfig::default()
                 };
                 OpenAiProvider::new(config)
@@ -184,7 +218,7 @@ impl Connection {
             }
             ProviderKind::Gemini => {
                 let config = GeminiConfig {
-                    base_url: self.base_url.clone(),
+                    base_url: self.normalized_base_url(),
                     api_key: non_empty(&self.api_key),
                     model: self.model.clone(),
                     thinking_effort: self.thinking_effort,
@@ -198,7 +232,7 @@ impl Connection {
     }
 
     pub fn models_url(&self) -> String {
-        let base = self.base_url.trim().trim_end_matches('/');
+        let base = self.normalized_base_url();
         match self.kind {
             ProviderKind::Claude => {
                 if base.ends_with("/v1") {
@@ -222,9 +256,12 @@ impl Connection {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder()
             .timeout(Duration::from_secs(20))
+            .user_agent(format!("pithgrid/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| error.to_string())?;
-        let mut request = client.get(self.models_url());
+        let mut request = client
+            .get(self.models_url())
+            .header(reqwest::header::ACCEPT, "application/json");
         match self.kind {
             ProviderKind::Claude => {
                 request = request
@@ -241,6 +278,26 @@ impl Connection {
             }
         }
         let response = request.send().await.map_err(|error| error.to_string())?;
+        let response = if response.status() == reqwest::StatusCode::NOT_FOUND
+            && self.kind == ProviderKind::OpenAiCompat
+        {
+            let base = self.normalized_base_url();
+            let root = base.strip_suffix("/v1").unwrap_or(&base);
+            let fallback = client
+                .get(format!("{root}/api/tags"))
+                .header(reqwest::header::ACCEPT, "application/json");
+            let fallback = if self.api_key.trim().is_empty() {
+                fallback
+            } else {
+                fallback.bearer_auth(self.api_key.trim())
+            };
+            match fallback.send().await {
+                Ok(fallback) if fallback.status().is_success() => fallback,
+                _ => response,
+            }
+        } else {
+            response
+        };
         let status = response.status();
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
@@ -286,7 +343,32 @@ fn parse_model_list(kind: ProviderKind, value: &Value) -> Vec<String> {
                     .collect()
             })
             .unwrap_or_default(),
-        ProviderKind::Claude | ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => value
+        ProviderKind::OpenAiCompat => value
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| model.get("id").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| {
+                value.get("models").and_then(Value::as_array).map(|models| {
+                    models
+                        .iter()
+                        .filter_map(|model| {
+                            model
+                                .get("name")
+                                .or_else(|| model.get("model"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::to_string)
+                        .collect()
+                })
+            })
+            .unwrap_or_default(),
+        ProviderKind::Claude | ProviderKind::ChatGpt => value
             .get("data")
             .and_then(Value::as_array)
             .map(|models| {
@@ -314,6 +396,66 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn local_connection(base_url: &str) -> Connection {
+        Connection {
+            kind: ProviderKind::OpenAiCompat,
+            name: "Local".into(),
+            api_key: String::new(),
+            base_url: base_url.into(),
+            model: "local-model".into(),
+            thinking_effort: None,
+        }
+    }
+
+    #[test]
+    fn normalizes_openai_compatible_base_urls() {
+        let connection = local_connection("http://localhost:11434");
+        assert_eq!(connection.models_url(), "http://localhost:11434/v1/models");
+        let connection = local_connection("http://localhost:11434/v1/chat/completions");
+        assert_eq!(connection.models_url(), "http://localhost:11434/v1/models");
+    }
+
+    #[test]
+    fn parses_ollama_tag_model_lists() {
+        let value = json!({"models":[{"name":"llama3:latest"},{"model":"qwen:7b"}]});
+        assert_eq!(
+            parse_model_list(ProviderKind::OpenAiCompat, &value),
+            vec!["llama3:latest".to_string(), "qwen:7b".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetches_models_from_a_local_openai_compatible_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("GET /v1/models "), "{request}");
+            let body = r#"{"data":[{"id":"local-model"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let connection = local_connection(&format!("http://{address}"));
+        let models = connection.fetch_models().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(models, vec!["local-model".to_string()]);
+    }
 
     #[test]
     fn saved_connection_round_trips_with_private_unix_permissions() {

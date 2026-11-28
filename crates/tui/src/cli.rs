@@ -320,6 +320,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             fetch_result = fetch_rx.recv() => {
                 if let Some(result) = fetch_result {
+                    if let Err(error) = &result {
+                        app.set_footer(
+                            format!("Model list failed: {error} · Tab enters a model manually"),
+                            FooterTone::Error,
+                            Some(Duration::from_secs(15)),
+                        );
+                    }
                     app.finish_model_fetch(result);
                 }
             }
@@ -472,6 +479,7 @@ async fn submit_command(
         }
         prompt => {
             app.push_user(prompt.to_string());
+            app.busy = true;
             runtime
                 .agent
                 .command_tx

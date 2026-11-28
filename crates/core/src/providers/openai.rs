@@ -116,9 +116,11 @@ impl OpenAiProvider {
             "model": self.config.model,
             "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
             "stream": true,
-            "stream_options": { "include_usage": self.config.include_usage },
             "temperature": self.config.temperature,
         });
+        if self.config.include_usage {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
         if let Some(effort) = self.config.thinking_effort {
             body["reasoning_effort"] = json!(match effort {
                 ThinkingEffort::Low => "low",
@@ -168,6 +170,25 @@ impl LlmProvider for OpenAiProvider {
                     "HTTP {status}: {}",
                     truncate(&detail, 1_000)
                 )));
+            }
+
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if content_type.contains("application/json") {
+                let value: Value = response
+                    .json()
+                    .await
+                    .map_err(|error| LlmError::Protocol(error.to_string()))?;
+                let mut events = parse_payload(&value.to_string())?;
+                events.push(LlmEvent::Done);
+                let output: LlmStream = Box::pin(stream::iter(
+                    events.into_iter().map(Ok::<_, LlmError>),
+                ));
+                return Ok(output);
             }
 
             let upstream = response.bytes_stream();
@@ -289,6 +310,7 @@ struct Chunk {
 struct Choice {
     #[serde(default)]
     delta: Delta,
+    message: Option<Delta>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -348,20 +370,20 @@ fn parse_payload(payload: &str) -> Result<Vec<LlmEvent>, LlmError> {
 
     let mut events = Vec::new();
     for choice in chunk.choices {
-        if let Some(thinking) = choice
-            .delta
+        let delta = choice.message.unwrap_or(choice.delta);
+        if let Some(thinking) = delta
             .reasoning_content
-            .or(choice.delta.reasoning)
+            .or(delta.reasoning)
             .filter(|text| !text.is_empty())
         {
             events.push(LlmEvent::Thinking(thinking));
         }
-        if let Some(content) = choice.delta.content {
+        if let Some(content) = delta.content {
             if !content.is_empty() {
                 events.push(LlmEvent::Delta(content));
             }
         }
-        for call in choice.delta.tool_calls.unwrap_or_default() {
+        for call in delta.tool_calls.unwrap_or_default() {
             let (name, arguments) = call
                 .function
                 .map(|function| (function.name, function.arguments))
@@ -466,6 +488,90 @@ mod tests {
             tools: Vec::new(),
         };
         assert!(provider.request_body(&request).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn parses_non_streaming_message_json() {
+        let payload = r#"{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
+        assert_eq!(parse_payload(payload).unwrap(), vec![LlmEvent::Delta("hello".into())]);
+    }
+
+    #[test]
+    fn request_body_omits_stream_options_for_compatible_servers() {
+        let provider = OpenAiProvider::new(OpenAiConfig {
+            base_url: "http://localhost:11434/v1".into(),
+            include_usage: false,
+            ..OpenAiConfig::default()
+        })
+        .unwrap();
+        let body = provider.request_body(&ChatRequest {
+            messages: vec![ChatMessage::user("hello")],
+            tools: Vec::new(),
+        });
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_non_streaming_json_from_a_compatible_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 2048];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("POST /v1/chat/completions "), "{request}");
+            assert!(!request.contains("stream_options"));
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let provider = OpenAiProvider::new(OpenAiConfig {
+            base_url: format!("http://{address}/v1"),
+            include_usage: false,
+            ..OpenAiConfig::default()
+        })
+        .unwrap();
+        let mut stream = provider
+            .stream_chat(ChatRequest {
+                messages: vec![ChatMessage::user("hi")],
+                tools: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.unwrap());
+        }
+        server.await.unwrap();
+        assert_eq!(events, vec![LlmEvent::Delta("hello".into()), LlmEvent::Done]);
     }
 
     #[test]

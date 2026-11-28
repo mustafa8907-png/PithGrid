@@ -499,6 +499,7 @@ impl App {
             }
             AgentEvent::Error(message) => {
                 self.seal_streams();
+                self.set_footer(message.clone(), FooterTone::Error, Some(Duration::from_secs(15)));
                 self.entries.push(ChatEntry::Error(message));
             }
             AgentEvent::TurnDone => {

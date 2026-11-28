@@ -28,7 +28,7 @@ path = "crates/tui/src/pith.rs"
 crossterm.workspace = true
 ctrlc = "3"
 futures-util.workspace = true
-pithgrid-core = { path = "crates/core", version = "0.1.0" }
+pithgrid-core = { path = "crates/core", version = "0.1.1" }
 ratatui.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -43,7 +43,7 @@ resolver = "2"
 members = ["crates/core", "crates/cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
