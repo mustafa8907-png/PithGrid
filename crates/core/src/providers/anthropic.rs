@@ -97,7 +97,7 @@ impl AnthropicProvider {
         }
         if config.api_key.is_none() && base.contains("api.anthropic.com") {
             return Err(LlmError::Config(
-                "ANTHROPIC_API_KEY is not set; use --mock for an offline session".into(),
+                "ANTHROPIC_API_KEY is not set; run /model in the TUI to connect a provider".into(),
             ));
         }
         let endpoint = if base.ends_with("/v1") {
@@ -118,7 +118,7 @@ impl AnthropicProvider {
             "max_tokens": self.config.max_tokens,
             "temperature": self.config.temperature,
             "stream": true,
-            "messages": convert_messages(&request.messages),
+            "messages": convert_messages(&request.messages, self.config.thinking_effort.is_some()),
         });
         if let Some(effort) = self.config.thinking_effort {
             let budget = match effort {
@@ -283,7 +283,7 @@ fn tool_json(tool: &ToolSpec, cache: bool) -> Value {
     value
 }
 
-fn convert_messages(messages: &[ChatMessage]) -> Vec<Value> {
+fn convert_messages(messages: &[ChatMessage], thinking_enabled: bool) -> Vec<Value> {
     let mut output: Vec<Value> = Vec::new();
     for message in messages {
         match message.role {
@@ -298,6 +298,21 @@ fn convert_messages(messages: &[ChatMessage]) -> Vec<Value> {
             }
             Role::Assistant => {
                 let mut blocks = Vec::new();
+                // With extended thinking enabled the API requires signed
+                // thinking blocks at the start of replayed assistant turns.
+                if thinking_enabled {
+                    if let (Some(thinking), Some(signature)) =
+                        (&message.thinking, &message.thinking_signature)
+                    {
+                        if !thinking.is_empty() && !signature.is_empty() {
+                            blocks.push(json!({
+                                "type": "thinking",
+                                "thinking": thinking,
+                                "signature": signature,
+                            }));
+                        }
+                    }
+                }
                 if let Some(text) = &message.content {
                     if !text.is_empty() {
                         blocks.push(json!({ "type": "text", "text": text }));
@@ -408,6 +423,7 @@ struct Delta {
     kind: String,
     text: Option<String>,
     thinking: Option<String>,
+    signature: Option<String>,
     partial_json: Option<String>,
 }
 
@@ -479,6 +495,13 @@ fn parse_event(payload: &str, state: &mut StreamState) -> Result<Vec<LlmEvent>, 
                             }
                         }
                     }
+                    "signature_delta" => {
+                        if let Some(signature) = delta.signature {
+                            if !signature.is_empty() {
+                                events.push(LlmEvent::ThinkingSignature(signature));
+                            }
+                        }
+                    }
                     "input_json_delta" => {
                         if let Some(partial) = delta.partial_json {
                             events.push(LlmEvent::ToolCallDelta {
@@ -525,6 +548,15 @@ mod tests {
     fn provider() -> AnthropicProvider {
         AnthropicProvider::new(AnthropicConfig {
             api_key: Some("test".into()),
+            ..AnthropicConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn thinking_provider() -> AnthropicProvider {
+        AnthropicProvider::new(AnthropicConfig {
+            api_key: Some("test".into()),
+            thinking_effort: Some(ThinkingEffort::Medium),
             ..AnthropicConfig::default()
         })
         .unwrap()
@@ -627,6 +659,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(events, vec![LlmEvent::Thinking("plan".into())]);
+    }
+
+    #[test]
+    fn parses_signature_delta() {
+        let mut state = StreamState::default();
+        let events = parse_event(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(events, vec![LlmEvent::ThinkingSignature("sig".into())]);
+    }
+
+    #[test]
+    fn thinking_blocks_are_replayed_when_thinking_is_enabled() {
+        let mut message = ChatMessage::assistant("answer", Vec::new());
+        message.thinking = Some("reasoning".into());
+        message.thinking_signature = Some("sig".into());
+        let request = ChatRequest {
+            messages: vec![ChatMessage::user("hello"), message],
+            tools: Vec::new(),
+        };
+        let body = thinking_provider().request_body(&request);
+        let content = &body["messages"][1]["content"];
+        assert_eq!(content[0]["type"], json!("thinking"));
+        assert_eq!(content[0]["thinking"], json!("reasoning"));
+        assert_eq!(content[0]["signature"], json!("sig"));
+        assert_eq!(content[1]["type"], json!("text"));
+
+        // Without thinking enabled the blocks must be omitted.
+        let body = provider().request_body(&request);
+        let content = &body["messages"][1]["content"];
+        assert_eq!(content[0]["type"], json!("text"));
     }
 
     #[test]

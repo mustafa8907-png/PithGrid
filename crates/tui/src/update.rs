@@ -128,6 +128,7 @@ pub fn schedule_apply(root: &Path) -> Result<(), String> {
 pub fn maybe_apply_from_args() -> bool {
     let args: Vec<_> = env::args_os().collect();
     if args.len() != 5 || args[1] != "--apply-update" {
+        sweep_stale_backups();
         return false;
     }
     let root = PathBuf::from(&args[2]);
@@ -153,15 +154,45 @@ fn apply(root: &Path, pid: u32, current: &Path) -> Result<(), String> {
             continue;
         }
         let target = directory.join(executable(name));
-        fs::copy(&source, &target).map_err(|error| error.to_string())?;
+        replace_binary(&source, &target)?;
     }
     fs::remove_dir_all(root).map_err(|error| error.to_string())?;
     Ok(())
 }
 
+/// Installs `source` over `target`. This helper process runs from `target`
+/// itself, and both Unix ("text file busy") and Windows ("access denied")
+/// refuse to open a running executable for writing, so a direct `fs::copy`
+/// onto the live binary always fails. Stage the new file next to the target,
+/// move the running one to a `.pithgrid-old` backup, then rename the staged
+/// file into place; renames stay legal while the old image is still loaded.
+fn replace_binary(source: &Path, target: &Path) -> Result<(), String> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| "cannot locate the installed binary".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    let staged = target.with_file_name(format!("{name}.pithgrid-new"));
+    let backup = target.with_file_name(format!("{name}.pithgrid-old"));
+    let _ = fs::remove_file(&staged);
+    let _ = fs::remove_file(&backup);
+    fs::copy(source, &staged).map_err(|error| error.to_string())?;
+    if target.exists() {
+        fs::rename(target, &backup).map_err(|error| error.to_string())?;
+    }
+    fs::rename(&staged, target).map_err(|error| error.to_string())?;
+    // The backup of the binary this helper runs from cannot be removed on
+    // Windows until the helper exits; the next start sweeps leftovers away.
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
 fn wait_for_exit(pid: u32) -> Result<(), String> {
+    // Bounded wait: a recycled PID would otherwise keep the detached helper
+    // alive forever, and the swap is rename-based so an early start is safe.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        if !process_alive(pid) {
+        if !process_alive(pid) || std::time::Instant::now() >= deadline {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(250));
@@ -204,6 +235,20 @@ fn executable(name: &str) -> String {
     }
 }
 
+/// Removes `*.pithgrid-old` backups left beside this executable by a previous
+/// update. The backup of the binary that performed the swap cannot be deleted
+/// while that helper still runs, so the first later start cleans it up.
+fn sweep_stale_backups() {
+    let Ok(current) = env::current_exe() else {
+        return;
+    };
+    let Some(name) = current.file_name() else {
+        return;
+    };
+    let backup = current.with_file_name(format!("{}.pithgrid-old", name.to_string_lossy()));
+    let _ = fs::remove_file(backup);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +269,38 @@ mod tests {
             latest: Version::new(0, 1, 0),
         };
         assert!(!info.available());
+    }
+
+    #[test]
+    fn replaces_a_binary_and_leaves_no_staging_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = env::temp_dir().join(format!(
+            "pithgrid-replace-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join(executable("pithgrid"));
+        let source = directory.join("new.bin");
+        fs::write(&target, b"old binary").unwrap();
+        fs::write(&source, b"new binary").unwrap();
+
+        replace_binary(&source, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new binary");
+        let leftovers: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".pithgrid-new") || name.ends_with(".pithgrid-old"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging files left behind: {leftovers:?}");
+        // A second replacement in place (the backup already gone) still works.
+        fs::write(&source, b"newer binary").unwrap();
+        replace_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"newer binary");
+        fs::remove_dir_all(&directory).unwrap();
     }
 }

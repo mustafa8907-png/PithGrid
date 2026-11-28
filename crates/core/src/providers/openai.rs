@@ -101,7 +101,7 @@ impl OpenAiProvider {
         }
         if config.api_key.is_none() && base.contains("api.openai.com") {
             return Err(LlmError::Config(
-                "OPENAI_API_KEY is not set; use --mock for an offline session".into(),
+                "OPENAI_API_KEY is not set; run /model in the TUI to connect a provider".into(),
             ));
         }
         Ok(Self {

@@ -21,7 +21,6 @@ pub enum ProviderKind {
     OpenAi,
     Anthropic,
     Gemini,
-    Mock,
 }
 
 impl ProviderKind {
@@ -30,23 +29,21 @@ impl ProviderKind {
             "" | "openai" | "openai-compatible" => Ok(Self::OpenAi),
             "anthropic" | "claude" => Ok(Self::Anthropic),
             "gemini" | "google" => Ok(Self::Gemini),
-            "mock" => Ok(Self::Mock),
             other => Err(LlmError::Config(format!(
-                "unsupported PITHGRID_PROVIDER={other}; expected openai, anthropic, gemini or mock"
+                "unsupported PITHGRID_PROVIDER={other}; expected openai, anthropic or gemini"
             ))),
         }
     }
 }
 
 /// Selects a provider from `PITHGRID_PROVIDER` (case-insensitive):
-/// `openai` (default), `anthropic`, `gemini` or `mock`.
+/// `openai` (default), `anthropic` or `gemini`.
 pub fn from_env() -> Result<Arc<dyn LlmProvider>, LlmError> {
     let requested = env::var("PITHGRID_PROVIDER").unwrap_or_else(|_| "openai".into());
     match ProviderKind::parse(&requested)? {
         ProviderKind::OpenAi => Ok(Arc::new(OpenAiProvider::from_env()?)),
         ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::from_env()?)),
         ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::from_env()?)),
-        ProviderKind::Mock => Ok(Arc::new(crate::llm::mock::MockProvider::new())),
     }
 }
 
@@ -66,7 +63,6 @@ mod tests {
             ProviderKind::Anthropic
         );
         assert_eq!(ProviderKind::parse("google").unwrap(), ProviderKind::Gemini);
-        assert_eq!(ProviderKind::parse("mock").unwrap(), ProviderKind::Mock);
         assert_eq!(ProviderKind::parse("").unwrap(), ProviderKind::OpenAi);
     }
 

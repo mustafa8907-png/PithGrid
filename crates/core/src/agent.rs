@@ -5,9 +5,12 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender};
 
+use crate::approver;
 use crate::context_pruner::{ContextPruner, DEFAULT_MIN_OUTPUT_CHARS, DEFAULT_RETAIN_TURNS};
+use crate::subagent;
 use crate::event::{AgentEvent, CostUpdate, UserCommand};
 use crate::llm::{ChatMessage, ChatRequest, LlmEvent, LlmProvider, Role, ToolCall, Usage};
+use crate::permissions::{decide, Decision, PermissionMode};
 use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
 use crate::session::{Session, COMPACTED_SUMMARY_PREFIX};
@@ -41,8 +44,9 @@ impl Default for Pricing {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub workspace: PathBuf,
-    /// Skip interactive approval for patch_file/exec.
-    pub auto_approve: bool,
+    /// How much the agent may do before it has to ask. The destructive
+    /// filter applies in every mode.
+    pub mode: PermissionMode,
     pub max_steps: usize,
     pub pricing: Pricing,
     /// Raw tool output is kept for this many completed turns before aging out.
@@ -57,7 +61,7 @@ impl AgentConfig {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
-            auto_approve: false,
+            mode: PermissionMode::default(),
             max_steps: 12,
             pricing: Pricing::default(),
             prune_after_turns: DEFAULT_RETAIN_TURNS,
@@ -186,6 +190,9 @@ impl Agent {
                 UserCommand::Approve { .. } => {
                     emit(&events, AgentEvent::Error("no approval pending".into())).await?;
                 }
+                UserCommand::Answer { .. } => {
+                    emit(&events, AgentEvent::Error("no question pending".into())).await?;
+                }
                 UserCommand::Cancel => {}
                 UserCommand::Quit => break,
             }
@@ -237,6 +244,8 @@ impl Agent {
             };
 
             let mut text = String::new();
+            let mut thinking = String::new();
+            let mut thinking_signature = String::new();
             let mut partial_calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
             let mut usage: Option<Usage> = None;
             let mut stream_error = None;
@@ -269,8 +278,12 @@ impl Agent {
                             }
                             Ok(LlmEvent::Thinking(delta)) => {
                                 if !delta.is_empty() {
+                                    thinking.push_str(&delta);
                                     emit(events, AgentEvent::Thinking(delta)).await?;
                                 }
+                            }
+                            Ok(LlmEvent::ThinkingSignature(signature)) => {
+                                thinking_signature.push_str(&signature);
                             }
                             Ok(LlmEvent::ToolCallDelta {
                                 index,
@@ -315,7 +328,7 @@ impl Agent {
                     push_message(
                         messages,
                         session,
-                        ChatMessage::assistant(text, Vec::new()),
+                        assistant_with_thinking(text, &thinking, &thinking_signature, Vec::new()),
                     );
                 }
                 emit(events, AgentEvent::TurnDone).await?;
@@ -344,7 +357,7 @@ impl Agent {
                     push_message(
                         messages,
                         session,
-                        ChatMessage::assistant(text, Vec::new()),
+                        assistant_with_thinking(text, &thinking, &thinking_signature, Vec::new()),
                     );
                 }
                 emit(events, AgentEvent::TurnDone).await?;
@@ -354,7 +367,7 @@ impl Agent {
             push_message(
                 messages,
                 session,
-                ChatMessage::assistant(text, calls.clone()),
+                assistant_with_thinking(text, &thinking, &thinking_signature, calls.clone()),
             );
             for call in calls {
                 let arguments = match serde_json::from_str::<Value>(&call.arguments) {
@@ -396,23 +409,130 @@ impl Agent {
                 )
                 .await?;
 
-                let execution = if needs_approval(&call.name) {
+                let execution = if call.name == "ask_user" {
                     match self
-                        .request_approval(&call, &arguments, commands, events)
+                        .request_answer(&call, &arguments, commands, events)
                         .await?
                     {
-                        Approval::Allow => {
-                            execute_with_cancel(&self.tools, &call, commands, queued).await?
-                        }
-                        Approval::Deny => ToolExecution::Done(ToolOutcome {
-                            output: "denied by user".into(),
-                            is_error: true,
+                        Answer::Received(text) => ToolExecution::Done(ToolOutcome {
+                            output: text,
+                            is_error: false,
                         }),
-                        Approval::Cancel => ToolExecution::Cancelled,
-                        Approval::Quit => return Ok(TurnOutcome::Quit),
+                        Answer::Cancel => ToolExecution::Cancelled,
+                        Answer::Quit => {
+                            record_interrupted_call(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                &call,
+                                &arguments,
+                            )
+                            .await?;
+                            return Ok(TurnOutcome::Quit);
+                        }
+                    }
+                } else if call.name == "spawn_agent" {
+                    match self
+                        .run_spawn_agent(&arguments, commands, events, queued)
+                        .await?
+                    {
+                        subagent::SubagentResult::Report { outcome, usage } => {
+                            if !usage.is_zero() {
+                                let update = cost_update(usage, self.config.pricing, session_usd);
+                                emit(events, AgentEvent::CostUpdate(update)).await?;
+                            }
+                            ToolExecution::Done(outcome)
+                        }
+                        subagent::SubagentResult::Cancelled => ToolExecution::Cancelled,
+                        subagent::SubagentResult::Quit => {
+                            record_interrupted_call(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                &call,
+                                &arguments,
+                            )
+                            .await?;
+                            return Ok(TurnOutcome::Quit);
+                        }
                     }
                 } else {
-                    execute_with_cancel(&self.tools, &call, commands, queued).await?
+                    match decide(self.config.mode, &call.name, &arguments).await {
+                        Decision::Allow => {
+                            execute_with_cancel(&self.tools, &call, commands, queued).await?
+                        }
+                        Decision::Reject(reason) => ToolExecution::Done(ToolOutcome {
+                            output: reason,
+                            is_error: true,
+                        }),
+                        Decision::AskUser => {
+                            match self
+                                .request_approval(&call, &arguments, commands, events)
+                                .await?
+                            {
+                                Approval::Allow => {
+                                    execute_with_cancel(&self.tools, &call, commands, queued)
+                                        .await?
+                                }
+                                Approval::Deny => ToolExecution::Done(ToolOutcome {
+                                    output: "denied by user".into(),
+                                    is_error: true,
+                                }),
+                                Approval::Cancel => ToolExecution::Cancelled,
+                                Approval::Quit => {
+                                    record_interrupted_call(
+                                        messages,
+                                        session,
+                                        pruner,
+                                        events,
+                                        &call,
+                                        &arguments,
+                                    )
+                                    .await?;
+                                    return Ok(TurnOutcome::Quit);
+                                }
+                            }
+                        }
+                        Decision::AskApprover => {
+                            match self
+                                .request_approver(
+                                    messages,
+                                    &call,
+                                    &arguments,
+                                    commands,
+                                    events,
+                                    session_usd,
+                                )
+                                .await?
+                            {
+                                Approval::Allow => {
+                                    execute_with_cancel(&self.tools, &call, commands, queued)
+                                        .await?
+                                }
+                                Approval::Deny => ToolExecution::Done(ToolOutcome {
+                                    output: "denied by the approver; ask the user or propose a \
+                                             smaller change"
+                                        .into(),
+                                    is_error: true,
+                                }),
+                                Approval::Cancel => ToolExecution::Cancelled,
+                                Approval::Quit => {
+                                    record_interrupted_call(
+                                        messages,
+                                        session,
+                                        pruner,
+                                        events,
+                                        &call,
+                                        &arguments,
+                                    )
+                                    .await?;
+                                    return Ok(TurnOutcome::Quit);
+                                }
+                            }
+                        }
+                    }
                 };
                 let cancelled = matches!(execution, ToolExecution::Cancelled);
                 let outcome = match execution {
@@ -421,7 +541,18 @@ impl Agent {
                         output: "cancelled by user".into(),
                         is_error: true,
                     },
-                    ToolExecution::Quit => return Ok(TurnOutcome::Quit),
+                    ToolExecution::Quit => {
+                        record_interrupted_call(
+                            messages,
+                            session,
+                            pruner,
+                            events,
+                            &call,
+                            &arguments,
+                        )
+                        .await?;
+                        return Ok(TurnOutcome::Quit);
+                    }
                 };
 
                 emit(
@@ -565,6 +696,7 @@ impl Agent {
                     match item {
                         Ok(LlmEvent::Delta(delta)) => summary.push_str(&delta),
                         Ok(LlmEvent::Thinking(_)) => {}
+                        Ok(LlmEvent::ThinkingSignature(_)) => {}
                         Ok(LlmEvent::Usage(value)) => usage = usage.merge(value),
                         Ok(LlmEvent::Done) => break,
                         Ok(LlmEvent::ToolCallDelta { .. }) => {}
@@ -633,9 +765,6 @@ impl Agent {
         commands: &mut Receiver<UserCommand>,
         events: &Sender<AgentEvent>,
     ) -> Result<Approval, AgentError> {
-        if self.config.auto_approve {
-            return Ok(Approval::Allow);
-        }
         emit(
             events,
             AgentEvent::ApprovalRequired {
@@ -658,7 +787,9 @@ impl Agent {
                 Some(UserCommand::Approve { .. }) => {
                     emit(events, AgentEvent::Error("approval id mismatch".into())).await?;
                 }
-                Some(UserCommand::Prompt(_)) | Some(UserCommand::Compact) => {
+                Some(UserCommand::Prompt(_))
+                | Some(UserCommand::Compact)
+                | Some(UserCommand::Answer { .. }) => {
                     emit(
                         events,
                         AgentEvent::Error("approval pending; answer y/n".into()),
@@ -668,6 +799,155 @@ impl Agent {
                 Some(UserCommand::Quit) => return Ok(Approval::Quit),
                 Some(UserCommand::Cancel) => return Ok(Approval::Cancel),
                 None => return Err(AgentError::CommandClosed),
+            }
+        }
+    }
+
+    /// Asks the user one question through the client and returns their answer
+    /// as the tool output. Mirrors `request_approval` but the reply is free
+    /// text (or a picked option).
+    async fn request_answer(
+        &self,
+        call: &ToolCall,
+        arguments: &Value,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+    ) -> Result<Answer, AgentError> {
+        let question = match arguments.get("question").and_then(Value::as_str) {
+            Some(question) if !question.trim().is_empty() => question.trim().to_string(),
+            _ => {
+                return Ok(Answer::Received(
+                    "error: ask_user needs a non-empty `question`".into(),
+                ))
+            }
+        };
+        let options = arguments
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        emit(
+            events,
+            AgentEvent::QuestionRequired {
+                id: call.id.clone(),
+                question,
+                options,
+            },
+        )
+        .await?;
+
+        loop {
+            match commands.recv().await {
+                Some(UserCommand::Answer { id, text }) if id == call.id => {
+                    let text = text.trim();
+                    return Ok(Answer::Received(if text.is_empty() {
+                        "the user did not answer".into()
+                    } else {
+                        text.to_string()
+                    }));
+                }
+                Some(UserCommand::Answer { .. }) => {
+                    emit(events, AgentEvent::Error("question id mismatch".into())).await?;
+                }
+                Some(UserCommand::Prompt(_))
+                | Some(UserCommand::Compact)
+                | Some(UserCommand::Approve { .. }) => {
+                    emit(
+                        events,
+                        AgentEvent::Error("question pending; answer first".into()),
+                    )
+                    .await?;
+                }
+                Some(UserCommand::Quit) => return Ok(Answer::Quit),
+                Some(UserCommand::Cancel) => return Ok(Answer::Cancel),
+                None => return Err(AgentError::CommandClosed),
+            }
+        }
+    }
+
+    /// Spawns a one-shot sub-agent for a `spawn_agent` tool call.
+    async fn run_spawn_agent(
+        &self,
+        arguments: &Value,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<subagent::SubagentResult, AgentError> {
+        let Some(task) = arguments
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|task| !task.is_empty())
+        else {
+            return Ok(subagent::SubagentResult::Report {
+                outcome: ToolOutcome {
+                    output: "error: spawn_agent needs a non-empty `task`".into(),
+                    is_error: true,
+                },
+                usage: Usage::default(),
+            });
+        };
+        let readonly = arguments
+            .get("readonly")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let name = arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("sub-agent")
+            .trim()
+            .to_string();
+        subagent::run(
+            self.provider.clone(),
+            &self.tools,
+            self.config.mode,
+            &name,
+            task,
+            readonly,
+            commands,
+            events,
+            queued,
+        )
+        .await
+    }
+
+    /// Auto mode: a cheap model call reviews the pending action against the
+    /// recent conversation. Escalates to the user when unsure or on error.
+    async fn request_approver(
+        &self,
+        messages: &[ChatMessage],
+        call: &ToolCall,
+        arguments: &Value,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        session_usd: &mut f64,
+    ) -> Result<Approval, AgentError> {
+        match approver::review(self.provider.as_ref(), messages, call, arguments).await {
+            Ok((verdict, usage)) => {
+                if !usage.is_zero() {
+                    let update = cost_update(usage, self.config.pricing, session_usd);
+                    emit(events, AgentEvent::CostUpdate(update)).await?;
+                }
+                Ok(match verdict {
+                    approver::Verdict::Allow => Approval::Allow,
+                    approver::Verdict::Deny => Approval::Deny,
+                    approver::Verdict::Escalate => {
+                        self.request_approval(call, arguments, commands, events)
+                            .await?
+                    }
+                })
+            }
+            Err(error) => {
+                emit(events, AgentEvent::Error(format!("approver: {error}"))).await?;
+                self.request_approval(call, arguments, commands, events)
+                    .await
             }
         }
     }
@@ -778,10 +1058,6 @@ fn cost_update(usage: Usage, pricing: Pricing, session_usd: &mut f64) -> CostUpd
     }
 }
 
-fn needs_approval(tool: &str) -> bool {
-    matches!(tool, "patch_file" | "exec")
-}
-
 async fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> Result<(), AgentError> {
     events.send(event).await.map_err(|_| AgentError::EventClosed)
 }
@@ -800,11 +1076,60 @@ enum Approval {
     Quit,
 }
 
+enum Answer {
+    Received(String),
+    Cancel,
+    Quit,
+}
+
 #[derive(Debug)]
 enum ToolExecution {
     Done(ToolOutcome),
     Cancelled,
     Quit,
+}
+
+/// Records a synthetic tool result when the user quits while a call is
+/// pending. Without it the persisted transcript ends in a dangling
+/// `tool_use`, which providers reject on the next resume.
+async fn record_interrupted_call(
+    messages: &mut Vec<ChatMessage>,
+    session: &mut Option<Session>,
+    pruner: &mut ContextPruner,
+    events: &Sender<AgentEvent>,
+    call: &ToolCall,
+    arguments: &Value,
+) -> Result<(), AgentError> {
+    let output = "interrupted by user".to_string();
+    emit(
+        events,
+        AgentEvent::ToolResult {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            output: output.clone(),
+            is_error: true,
+        },
+    )
+    .await?;
+    pruner.record(call, arguments, &output, true);
+    push_message(messages, session, ChatMessage::tool(call.id.clone(), output));
+    Ok(())
+}
+
+/// Builds the assistant message, preserving reasoning text and its signature
+/// so Anthropic extended thinking can be replayed on the next request.
+fn assistant_with_thinking(
+    text: String,
+    thinking: &str,
+    thinking_signature: &str,
+    tool_calls: Vec<ToolCall>,
+) -> ChatMessage {
+    let mut message = ChatMessage::assistant(text, tool_calls);
+    if !thinking.is_empty() {
+        message.thinking = Some(thinking.to_string());
+        message.thinking_signature = (!thinking_signature.is_empty()).then_some(thinking_signature.to_string());
+    }
+    message
 }
 
 async fn execute_with_cancel(
@@ -816,10 +1141,14 @@ async fn execute_with_cancel(
     if call.name != "exec" {
         return Ok(ToolExecution::Done(tools.execute(call).await));
     }
+    // Pin the execution future across loop iterations: re-creating it inside
+    // `select!` would abort and restart the running command on each new
+    // command, duplicating side effects.
+    let mut execution = Box::pin(tools.execute(call));
     loop {
         tokio::select! {
             biased;
-            outcome = tools.execute(call) => return Ok(ToolExecution::Done(outcome)),
+            outcome = &mut execution => return Ok(ToolExecution::Done(outcome)),
             command = commands.recv() => {
                 match command {
                     Some(UserCommand::Cancel) => return Ok(ToolExecution::Cancelled),
@@ -888,6 +1217,45 @@ mod tests {
         arguments: &'static str,
     }
 
+    /// Plays back scripted response sets, one per `stream_chat` call. Used
+    /// for flows that touch more than one model request (sub-agents, the
+    /// auto-mode approver).
+    struct ScriptedProvider {
+        responses: Mutex<Vec<Vec<LlmEvent>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(responses: Vec<Vec<LlmEvent>>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+            }
+        }
+    }
+
+    impl LlmProvider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "scripted"
+        }
+
+        fn stream_chat<'a>(&'a self, _request: ChatRequest) -> LlmFuture<'a> {
+            let mut responses = self.responses.lock().unwrap();
+            let events = if responses.is_empty() {
+                vec![LlmEvent::Delta("done".into()), LlmEvent::Done]
+            } else {
+                responses.remove(0)
+            };
+            Box::pin(async move {
+                let output: LlmStream =
+                    Box::pin(stream::iter(events.into_iter().map(Ok::<_, LlmError>)));
+                Ok(output)
+            })
+        }
+    }
+
     impl LlmProvider for TestProvider {
         fn name(&self) -> &str {
             "test"
@@ -941,14 +1309,18 @@ mod tests {
     fn spawn_agent(
         provider: TestProvider,
         dir: &TestDir,
-        auto_approve: bool,
+        yolo: bool,
     ) -> (
         mpsc::Sender<UserCommand>,
         mpsc::Receiver<AgentEvent>,
         tokio::task::JoinHandle<Result<(), AgentError>>,
     ) {
         let mut config = AgentConfig::new(dir.path());
-        config.auto_approve = auto_approve;
+        config.mode = if yolo {
+            PermissionMode::Yolo
+        } else {
+            PermissionMode::Ask
+        };
         let agent = Agent::new(Arc::new(provider), config).unwrap();
         let (commands, command_rx) = mpsc::channel(8);
         let (event_tx, events) = mpsc::channel(32);
@@ -1146,6 +1518,68 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn yolo_rejects_destructive_commands_without_approval() {
+        let dir = TestDir::new();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "exec",
+                arguments: r#"{"cmd":"rm -rf /"}"#,
+            },
+            &dir,
+            true,
+        );
+
+        commands
+            .send(UserCommand::Prompt("clean up".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: true, .. }
+                if output.contains("refused")
+        )));
+        assert!(!seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. })));
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_edits_applies_patches_but_still_asks_for_commands() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let mut config = AgentConfig::new(dir.path());
+        config.mode = PermissionMode::AcceptEdits;
+        let provider = TestProvider {
+            tool: "patch_file",
+            arguments: r#"{"path":"a.txt","search":"x","replace":"y"}"#,
+        };
+        let agent = Agent::new(Arc::new(provider), config).unwrap();
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = mpsc::channel(32);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+
+        commands
+            .send(UserCommand::Prompt("patch it".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(has_tool_result(&seen, "ok", false));
+        assert!(!seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. })));
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "y");
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     struct PendingProvider;
 
     impl LlmProvider for PendingProvider {
@@ -1183,6 +1617,128 @@ mod tests {
         assert!(matches!(next_event(&mut events).await, AgentEvent::TurnDone));
         commands.send(UserCommand::Quit).await.unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    /// A long-running command so a quit can race the execution.
+    fn long_exec_arguments() -> &'static str {
+        if cfg!(windows) {
+            r#"{"cmd":"ping -n 8 127.0.0.1 > NUL"}"#
+        } else {
+            r#"{"cmd":"sleep 8"}"#
+        }
+    }
+
+    #[tokio::test]
+    async fn quit_during_exec_records_a_tool_result() {
+        let dir = TestDir::new();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "exec",
+                arguments: long_exec_arguments(),
+            },
+            &dir,
+            true,
+        );
+
+        commands
+            .send(UserCommand::Prompt("run it".into()))
+            .await
+            .unwrap();
+        loop {
+            let event = next_event(&mut events).await;
+            if matches!(event, AgentEvent::ToolCall { .. }) {
+                break;
+            }
+        }
+        // Give the command time to actually start.
+        sleep(Duration::from_millis(300)).await;
+        commands.send(UserCommand::Quit).await.unwrap();
+
+        task.await.unwrap().unwrap();
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        assert!(has_tool_result(&seen, "interrupted by user", true));
+    }
+
+    #[tokio::test]
+    async fn quit_during_approval_records_a_tool_result() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "patch_file",
+                arguments: r#"{"path":"a.txt","search":"x","replace":"y"}"#,
+            },
+            &dir,
+            false,
+        );
+
+        commands
+            .send(UserCommand::Prompt("patch it".into()))
+            .await
+            .unwrap();
+        loop {
+            let event = next_event(&mut events).await;
+            if matches!(event, AgentEvent::ApprovalRequired { .. }) {
+                break;
+            }
+        }
+        commands.send(UserCommand::Quit).await.unwrap();
+
+        task.await.unwrap().unwrap();
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        assert!(has_tool_result(&seen, "interrupted by user", true));
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_does_not_restart_a_running_exec() {
+        let dir = TestDir::new();
+        let marker = dir.path().join("marker.txt");
+        // Appends the marker, then keeps running so the queued prompt below
+        // arrives while the exec is still in flight. Forward slashes keep
+        // the path valid inside the JSON arguments.
+        let marker = marker.to_string_lossy().replace('\\', "/");
+        let tail = if cfg!(windows) {
+            "ping -n 2 127.0.0.1 > NUL"
+        } else {
+            "sleep 2"
+        };
+        let arguments = format!(r#"{{"cmd":"echo ran>> {marker} && {tail}"}}"#);
+        let arguments: &'static str = Box::leak(arguments.into_boxed_str());
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider { tool: "exec", arguments },
+            &dir,
+            true,
+        );
+
+        commands
+            .send(UserCommand::Prompt("run it".into()))
+            .await
+            .unwrap();
+        loop {
+            let event = next_event(&mut events).await;
+            if matches!(event, AgentEvent::ToolCall { .. }) {
+                break;
+            }
+        }
+        // Arrives while the exec is still running; with a re-created future
+        // the command would be dropped and run twice.
+        commands
+            .send(UserCommand::Prompt("queued".into()))
+            .await
+            .unwrap();
+        let _ = until_done(&mut events).await;
+        let _ = until_done(&mut events).await;
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let contents = fs::read_to_string(&marker).unwrap();
+        assert_eq!(contents.lines().count(), 2, "each exec must run exactly once");
     }
 
     struct SummaryProvider {
@@ -1306,5 +1862,215 @@ mod tests {
             .unwrap()
             .contains("summary: did work"));
         assert_eq!(messages[1].content.as_deref(), Some("again"));
+    }
+
+    fn spawn_with_provider(
+        provider: Arc<dyn LlmProvider>,
+        dir: &TestDir,
+        mode: PermissionMode,
+    ) -> (
+        mpsc::Sender<UserCommand>,
+        mpsc::Receiver<AgentEvent>,
+        tokio::task::JoinHandle<Result<(), AgentError>>,
+    ) {
+        let mut config = AgentConfig::new(dir.path());
+        config.mode = mode;
+        let agent = Agent::new(provider, config).unwrap();
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, events) = mpsc::channel(32);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+        (commands, events, task)
+    }
+
+    #[tokio::test]
+    async fn ask_user_returns_the_users_answer() {
+        let dir = TestDir::new();
+        let (commands, mut events, task) = spawn_with_provider(
+            Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("q1".into()),
+                        name: Some("ask_user".into()),
+                        arguments: Some(
+                            r#"{"question":"Which file?","options":["a.rs","b.rs"]}"#.into(),
+                        ),
+                    },
+                    LlmEvent::Done,
+                ],
+                vec![LlmEvent::Delta("ok".into()), LlmEvent::Done],
+            ])),
+            &dir,
+            PermissionMode::Ask,
+        );
+
+        commands
+            .send(UserCommand::Prompt("which one".into()))
+            .await
+            .unwrap();
+        let question_id = loop {
+            match next_event(&mut events).await {
+                AgentEvent::QuestionRequired {
+                    id,
+                    question,
+                    options,
+                } => {
+                    assert_eq!(question, "Which file?");
+                    assert_eq!(options, vec!["a.rs".to_string(), "b.rs".to_string()]);
+                    break id;
+                }
+                AgentEvent::ToolCall { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        };
+
+        commands
+            .send(UserCommand::Answer {
+                id: question_id,
+                text: "b.rs".into(),
+            })
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(has_tool_result(&seen, "b.rs", false));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_mode_lets_the_approver_allow_a_command() {
+        let dir = TestDir::new();
+        let (commands, mut events, task) = spawn_with_provider(
+            Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("c1".into()),
+                        name: Some("exec".into()),
+                        arguments: Some(r#"{"cmd":"echo hi"}"#.into()),
+                    },
+                    LlmEvent::Done,
+                ],
+                vec![LlmEvent::Delta("ALLOW".into()), LlmEvent::Done],
+                vec![LlmEvent::Delta("done".into()), LlmEvent::Done],
+            ])),
+            &dir,
+            PermissionMode::Auto,
+        );
+
+        commands
+            .send(UserCommand::Prompt("run it".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: false, .. } if output.contains("hi")
+        )));
+        assert!(!seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. })));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_mode_approver_deny_blocks_the_call() {
+        let dir = TestDir::new();
+        let (commands, mut events, task) = spawn_with_provider(
+            Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("c1".into()),
+                        name: Some("exec".into()),
+                        arguments: Some(r#"{"cmd":"echo hi"}"#.into()),
+                    },
+                    LlmEvent::Done,
+                ],
+                vec![LlmEvent::Delta("DENY".into()), LlmEvent::Done],
+                vec![LlmEvent::Delta("done".into()), LlmEvent::Done],
+            ])),
+            &dir,
+            PermissionMode::Auto,
+        );
+
+        commands
+            .send(UserCommand::Prompt("run it".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: true, .. }
+                if output.contains("denied by the approver")
+        )));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn readonly_subagent_reports_back_without_editing() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let (commands, mut events, task) = spawn_with_provider(
+            Arc::new(ScriptedProvider::new(vec![
+                // Parent: spawn the read-only scout.
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("s0".into()),
+                        name: Some("spawn_agent".into()),
+                        arguments: Some(
+                            r#"{"task":"scout the workspace","name":"scout","readonly":true}"#
+                                .into(),
+                        ),
+                    },
+                    LlmEvent::Done,
+                ],
+                // Sub-agent, first request: tries an edit.
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("s1".into()),
+                        name: Some("patch_file".into()),
+                        arguments: Some(
+                            r#"{"path":"a.txt","search":"x","replace":"y"}"#.into(),
+                        ),
+                    },
+                    LlmEvent::Done,
+                ],
+                // Sub-agent, second request: final report.
+                vec![
+                    LlmEvent::Delta("report: nothing to change".into()),
+                    LlmEvent::Done,
+                ],
+                // Parent continues with the report in hand.
+                vec![LlmEvent::Delta("done".into()), LlmEvent::Done],
+            ])),
+            &dir,
+            PermissionMode::Ask,
+        );
+
+        commands
+            .send(UserCommand::Prompt("scout".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(has_tool_result(&seen, "report: nothing to change", false));
+        assert!(seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::SubagentStarted { name } if name == "scout")));
+        assert!(seen.iter().any(
+            |event| matches!(event, AgentEvent::SubagentFinished { name, .. } if name == "scout")
+        ));
+        // The read-only sub-agent's edit attempt must not have been applied.
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
     }
 }

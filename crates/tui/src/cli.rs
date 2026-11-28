@@ -3,8 +3,8 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 use crossterm::event::{Event, EventStream, KeyEventKind, MouseButton, MouseEventKind};
 use futures_util::StreamExt;
 use pithgrid_core::{
-    Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, MockProvider, Pricing, RepoMap,
-    Session, SessionManager, ThinkingEffort, UserCommand,
+    Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing, RepoMap,
+    Session, SessionManager, ThinkingEffort, UnconfiguredProvider, UserCommand,
 };
 use ratatui::{backend::CrosstermBackend, Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
@@ -40,7 +40,7 @@ const HELP: &str = "PithGrid TUI commands:\n\
 
 #[derive(Debug, Clone, Copy)]
 struct Options {
-    mock: bool,
+    mode: PermissionMode,
     auto_approve: bool,
     resume: bool,
     session: bool,
@@ -96,37 +96,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let workspace = env::current_dir()?;
-    // A missing API key must not block startup: fall back to the offline mock
-    // provider so /model can connect a real one from inside the TUI.
-    let offline = options.mock
-        || env::var("PITHGRID_PROVIDER")
-            .map(|value| value.trim().eq_ignore_ascii_case("mock"))
-            .unwrap_or(false);
-    let mut connection = if offline {
-        None
-    } else {
-        Connection::from_env().or_else(|| Connection::load(&workspace))
-    };
-    let mut offline_reason: Option<String> = None;
+    // A saved provider.json wins over ambient environment variables: the
+    // user's explicit /model choice must survive launches where the shell
+    // exports a default API key.
+    let mut connection = Connection::load(&workspace).or_else(|| Connection::from_env());
+    let mut connection_notice: Option<String> = None;
     let provider: Arc<dyn LlmProvider> = match &connection {
         Some(current) => match current.provider() {
             Ok(provider) => provider,
             Err(error) => {
+                connection_notice = Some(format!(
+                    "saved provider could not start: {error}; /model to reconnect"
+                ));
                 connection = None;
-                offline_reason = Some(error);
-                Arc::new(MockProvider::new())
+                Arc::new(UnconfiguredProvider::new())
             }
         },
         None => {
-            if !offline {
-                offline_reason = Some("no API key configured".to_string());
-            }
-            Arc::new(MockProvider::new())
+            connection_notice = Some(
+                "No provider connected. Run /model to connect Claude, ChatGPT, Gemini or an OpenAI-compatible endpoint."
+                    .into(),
+            );
+            Arc::new(UnconfiguredProvider::new())
         }
     };
 
     let mut config = AgentConfig::new(&workspace);
-    config.auto_approve = options.auto_approve;
+    config.mode = options.mode;
     config.max_steps = env_usize("PITHGRID_MAX_STEPS", 12)?.max(1);
     config.prune_after_turns =
         env_usize("PITHGRID_PRUNE_AFTER_TURNS", config.prune_after_turns)?.max(1);
@@ -209,10 +205,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.set_thinking_effort(runtime.thinking_effort);
     app.restore_history(&history);
     app.push_notice(session_notice);
-    if let Some(reason) = offline_reason {
-        app.push_notice(format!(
-            "offline mock provider ({reason}); /model to connect"
-        ));
+    if let Some(notice) = connection_notice {
+        app.push_notice(notice);
     }
     app.push_notice("PithGrid ready. Type / for commands, ? for shortcuts.");
     app.context_window = env_usize("PITHGRID_CONTEXT_WINDOW", app.context_window)?;
@@ -386,6 +380,13 @@ async fn handle_action(
                 .send(UserCommand::Approve { id, allowed })
                 .await?;
         }
+        Action::Answer { id, text } => {
+            runtime
+                .agent
+                .command_tx
+                .send(UserCommand::Answer { id, text })
+                .await?;
+        }
         Action::Scroll(delta) => app.scroll_chat(delta),
         Action::FetchModels(connection) => {
             let tx = fetch_tx.clone();
@@ -398,7 +399,7 @@ async fn handle_action(
             app.set_thinking_effort(effort);
             if let Some(mut connection) = runtime.connection.clone() {
                 connection.thinking_effort = effort;
-                switch_provider(app, runtime, connection).await?;
+                switch_provider(app, runtime, connection, SwitchKind::Thinking).await?;
             }
             let label = match effort {
                 Some(ThinkingEffort::Low) => "low",
@@ -409,7 +410,7 @@ async fn handle_action(
             app.push_notice(format!("thinking effort: {label}"));
         }
         Action::ConnectProvider(connection) => {
-            switch_provider(app, runtime, connection).await?;
+            switch_provider(app, runtime, connection, SwitchKind::FullReset).await?;
         }
         Action::ResumeSession(id) => {
             resume_session(app, runtime, &id).await?;
@@ -505,7 +506,7 @@ async fn new_session(
         .unwrap_or_else(|| "started a new in-memory session".to_string());
     app.reset_chat();
     let connection = runtime.connection.clone();
-    restart_agent(app, runtime, connection, session, Vec::new()).await?;
+    restart_agent(app, runtime, connection, session, Vec::new(), true).await?;
     app.push_notice(notice);
     Ok(())
 }
@@ -529,15 +530,24 @@ async fn resume_session(
     );
     app.reset_chat();
     let connection = runtime.connection.clone();
-    restart_agent(app, runtime, connection, Some(session), history).await?;
+    restart_agent(app, runtime, connection, Some(session), history, true).await?;
     app.push_notice(notice);
     Ok(())
+}
+
+/// How a provider switch interacts with the visible chat.
+enum SwitchKind {
+    /// Provider/model change: rebuild the chat from the transcript.
+    FullReset,
+    /// Thinking-effort change: keep the visible conversation and cost.
+    Thinking,
 }
 
 async fn switch_provider(
     app: &mut App,
     runtime: &mut Runtime,
     connection: Connection,
+    kind: SwitchKind,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut connection = connection;
     connection.thinking_effort = runtime.thinking_effort;
@@ -545,16 +555,33 @@ async fn switch_provider(
         app.push_notice(format!("provider connection failed: {error}"));
         return Ok(());
     }
-    let history = runtime
-        .session
-        .as_ref()
-        .map(|session| session.messages())
-        .transpose()?
-        .unwrap_or_default();
-    app.reset_chat();
+    let preserve_chat = matches!(kind, SwitchKind::Thinking);
+    let history = if preserve_chat {
+        match runtime.session.as_ref() {
+            Some(session) => session.messages()?,
+            // Without a transcript, rebuild from what is on screen so the
+            // restarted agent keeps the conversation in context.
+            None => app.visible_history(),
+        }
+    } else {
+        runtime
+            .session
+            .as_ref()
+            .map(|session| session.messages())
+            .transpose()?
+            .unwrap_or_default()
+    };
+    if preserve_chat {
+        app.finalize_streaming();
+    } else {
+        app.reset_chat();
+    }
     let session = runtime.session.clone();
     let saved = connection.clone();
-    restart_agent(app, runtime, Some(connection), session, history).await?;
+    restart_agent(app, runtime, Some(connection), session, history, !matches!(kind, SwitchKind::Thinking)).await?;
+    if preserve_chat {
+        return Ok(());
+    }
     if let Err(error) = saved.save(&runtime.workspace) {
         app.set_footer(
             format!("provider connected, but could not be saved: {error}"),
@@ -578,10 +605,11 @@ async fn restart_agent(
     connection: Option<Connection>,
     session: Option<Session>,
     history: Vec<ChatMessage>,
+    restore_chat: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let provider: Arc<dyn LlmProvider> = match &connection {
         Some(connection) => connection.provider()?,
-        None => Arc::new(MockProvider::new()),
+        None => Arc::new(UnconfiguredProvider::new()),
     };
     let provider_name = connection
         .as_ref()
@@ -602,7 +630,9 @@ async fn restart_agent(
     runtime.session = session;
     runtime.connection = connection;
     app.set_provider(provider_name, provider_model, session_id);
-    app.restore_history(&history);
+    if restore_chat {
+        app.restore_history(&history);
+    }
     Ok(())
 }
 
@@ -691,16 +721,25 @@ async fn upgrade_from_cli() -> Result<(), Box<dyn std::error::Error>> {
 
 fn parse_args() -> Result<Options, String> {
     let mut options = Options {
-        mock: false,
+        mode: PermissionMode::Ask,
         auto_approve: false,
         resume: false,
         session: true,
         upgrade: false,
     };
-    for argument in env::args().skip(1) {
-        match argument.as_str() {
-            "--mock" => options.mock = true,
-            "--yes" | "-y" => options.auto_approve = true,
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--yes" | "-y" => {
+                options.mode = PermissionMode::Yolo;
+                options.auto_approve = true;
+            }
+            "--mode" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--mode needs a value")?;
+                options.mode = PermissionMode::parse(value)?;
+            }
             "--resume" => options.resume = true,
             "--no-session" => options.session = false,
             "--upgrade" => options.upgrade = true,
@@ -710,6 +749,7 @@ fn parse_args() -> Result<Options, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+        index += 1;
     }
     Ok(options)
 }
@@ -718,20 +758,22 @@ fn print_help() {
     println!(
         "PithGrid TUI\n\
          \n\
-         usage: pithgrid [--mock] [--yes] [--resume] [--no-session] [--upgrade]\n\
+         usage: pithgrid [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session] [--upgrade]\n\
          \n\
-         --mock        offline mock provider (no API key, no network)\n\
          --upgrade     install the latest release, then exit\n\
-         --yes         auto-approve patch_file and exec\n\
+         --mode        permission mode: ask (default), accept-edits (edits run\n\
+                       unasked, commands are approved), auto (approver agent,\n\
+                       falls back to ask), yolo (everything unasked)\n\
+         --yes         shorthand for --mode yolo\n\
          --resume      load the newest .pithgrid/sessions/*.jsonl transcript\n\
          --no-session  disable transcript recording\n\
          \n\
-         Without an API key PithGrid starts offline on the mock provider; use\n\
-         /model inside the TUI to connect Claude, ChatGPT, Gemini or a local\n\
-         OpenAI-compatible endpoint. Provider choices are saved in\n\
+         Without a connected provider PithGrid starts idle; use /model inside\n\
+         the TUI to connect Claude, ChatGPT, Gemini or a local\n\
+         OpenAI-compatible endpoint. The choice is saved in\n\
          .pithgrid/provider.json and restored on the next launch.\n\
          \n\
-         env: PITHGRID_PROVIDER=openai|anthropic|gemini|mock\n\
+         env: PITHGRID_PROVIDER=openai|anthropic|gemini\n\
               OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY\n\
               OPENAI_BASE_URL / ANTHROPIC_BASE_URL / GEMINI_BASE_URL\n\
               OPENAI_MODEL / ANTHROPIC_MODEL / GEMINI_MODEL\n\

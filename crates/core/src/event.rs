@@ -29,6 +29,17 @@ pub enum AgentEvent {
         tool: String,
         arguments: Value,
     },
+    /// The agent asked the user a question and needs `UserCommand::Answer`
+    /// with this id. `options` may be empty for a free-text answer.
+    QuestionRequired {
+        id: String,
+        question: String,
+        options: Vec<String>,
+    },
+    /// A spawned sub-agent started working on its task.
+    SubagentStarted { name: String },
+    /// A spawned sub-agent finished; `summary` is its final report.
+    SubagentFinished { name: String, summary: String },
     /// A manual `/compact` finished. `removed` is the number of non-system
     /// messages that were replaced by the summary.
     Compacted {
@@ -58,6 +69,8 @@ pub enum UserCommand {
     /// Replace the conversation with a model-generated technical summary.
     Compact,
     Approve { id: String, allowed: bool },
+    /// Reply to a pending `AgentEvent::QuestionRequired`.
+    Answer { id: String, text: String },
     /// Stop the active model/tool turn without exiting the session.
     Cancel,
     Quit,

@@ -4,23 +4,27 @@
 //! values over Tokio MPSC channels.
 
 pub mod agent;
+pub mod approver;
 pub mod context_pruner;
 pub mod event;
 pub mod llm;
+pub mod permissions;
 pub mod prompt;
 pub mod providers;
 pub mod repo_map;
 pub mod session;
+pub mod subagent;
 pub mod tools;
 
 pub use agent::{Agent, AgentConfig, AgentError, Pricing};
 pub use context_pruner::ContextPruner;
 pub use event::{AgentEvent, CostUpdate, UserCommand};
+pub use permissions::{Decision, PermissionMode};
 pub use llm::{
     ChatMessage, ChatRequest, LlmError, LlmEvent, LlmProvider, LlmStream, Role, ToolCall,
     ToolSpec, ThinkingEffort, Usage,
 };
-pub use llm::mock::MockProvider;
+pub use llm::unconfigured::UnconfiguredProvider;
 pub use prompt::SYSTEM_PROMPT;
 pub use providers::{
     AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, OpenAiConfig,

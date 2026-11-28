@@ -5,13 +5,68 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use tokio::{fs, process::Command, time::timeout};
+use tokio::{
+    fs,
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    time::timeout,
+};
 
 use crate::llm::{ToolCall, ToolSpec};
 
 const MAX_READ_LINES: usize = 400;
 const MAX_OUTPUT_CHARS: usize = 8_000;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wraps a spawned child so that dropping it or hitting the timeout kills the
+/// whole process tree, not just the shell. On Unix the group kill covers the
+/// tree; on Windows `taskkill /T` is the portable equivalent.
+struct ManagedChild {
+    inner: Child,
+    tree_killed: bool,
+}
+
+impl ManagedChild {
+    fn new(inner: Child) -> Self {
+        Self {
+            inner,
+            tree_killed: false,
+        }
+    }
+
+    fn kill_tree(&mut self) {
+        if self.tree_killed {
+            return;
+        }
+        self.tree_killed = true;
+        #[cfg(windows)]
+        if let Some(pid) = self.inner.id() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(windows))]
+        let _ = self.inner.start_kill();
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_tree();
+    }
+}
+
+async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    if let Some(mut pipe) = pipe {
+        if pipe.read_to_end(&mut buffer).await.is_err() {
+            return buffer;
+        }
+    }
+    buffer
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
@@ -47,6 +102,19 @@ impl ToolRegistry {
     /// Three compact schemas: every extra description costs tokens on
     /// every model request, so contracts live in the one-line docs.
     pub fn specs(&self) -> Vec<ToolSpec> {
+        Self::specs_for(&["read_lines", "patch_file", "exec", "ask_user"])
+    }
+
+    /// Tool contracts restricted to the given names, for sub-agents and
+    /// other restricted loops. Unknown names are skipped.
+    pub fn specs_for(allowed: &[&str]) -> Vec<ToolSpec> {
+        Self::all_specs()
+            .into_iter()
+            .filter(|spec| allowed.contains(&spec.name.as_str()))
+            .collect()
+    }
+
+    fn all_specs() -> Vec<ToolSpec> {
         vec![
             ToolSpec {
                 name: "read_lines".into(),
@@ -86,6 +154,40 @@ impl ToolRegistry {
                     "additionalProperties": false
                 }),
             },
+            ToolSpec {
+                name: "ask_user".into(),
+                description: "Ask the user one question and wait; they may pick an \
+option (1, 2, ...) or type free text."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string" },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        }
+                    },
+                    "required": ["question"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "spawn_agent".into(),
+                description: "Run an isolated sub-agent on one self-contained task; it \
+cannot ask questions and its final report is returned here."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string" },
+                        "name": { "type": "string" },
+                        "readonly": { "type": "boolean" }
+                    },
+                    "required": ["task"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -104,6 +206,9 @@ impl ToolRegistry {
             "read_lines" => self.read_lines(&arguments).await,
             "patch_file" => self.patch_file(&arguments).await,
             "exec" => self.exec(&arguments).await,
+            // Routed by the agent loop to the client; reaching this means the
+            // routing was skipped.
+            "ask_user" => Err("ask_user is answered by the client, not executed".into()),
             other => Err(format!("unknown tool: {other}")),
         };
 
@@ -191,18 +296,28 @@ impl ToolRegistry {
         command.process_group(0);
         command
             .current_dir(&self.root)
-            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let child = command
             .spawn()
             .map_err(|error| format!("spawn failed: {error}"))?;
+        let mut child = ManagedChild::new(child);
         #[cfg(unix)]
-        let child_pid = child.id();
+        let child_pid = child.inner.id();
 
-        let output = match timeout(self.exec_timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(error)) => return Err(format!("exec failed: {error}")),
+        let stdout = child.inner.stdout.take();
+        let stderr = child.inner.stderr.take();
+        let wait = async {
+            let (stdout, stderr, status) = tokio::join!(
+                read_pipe(stdout),
+                read_pipe(stderr),
+                child.inner.wait()
+            );
+            (stdout, stderr, status)
+        };
+
+        let output = match timeout(self.exec_timeout, wait).await {
+            Ok(output) => output,
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(pid) = child_pid {
@@ -212,15 +327,17 @@ impl ToolRegistry {
                         .status()
                         .await;
                 }
+                child.kill_tree();
                 return Err(format!(
                     "exec timed out after {}s",
                     self.exec_timeout.as_secs()
                 ));
             }
         };
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (stdout, stderr, status) = output;
+        let status = status.map_err(|error| format!("exec failed: {error}"))?;
+        let stdout = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr);
         let mut text = String::new();
         if !stdout.is_empty() {
             text.push_str(&stdout);
@@ -231,7 +348,7 @@ impl ToolRegistry {
             }
             text.push_str(&stderr);
         }
-        if output.status.success() {
+        if status.success() {
             if text.is_empty() {
                 Ok("ok".into())
             } else {
@@ -240,7 +357,7 @@ impl ToolRegistry {
         } else {
             Err(format!(
                 "exit {}\n{text}",
-                output.status.code().unwrap_or(-1)
+                status.code().unwrap_or(-1)
             ))
         }
     }

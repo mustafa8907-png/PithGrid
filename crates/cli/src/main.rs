@@ -4,17 +4,13 @@ use std::{
     sync::Arc,
 };
 
-use pithgrid_core::{
-    Agent, AgentConfig, AgentEvent, LlmProvider, MockProvider, Pricing, SessionManager,
-    UserCommand,
-};
+use pithgrid_core::{Agent, AgentConfig, AgentEvent, LlmProvider, PermissionMode, Pricing, SessionManager, UserCommand};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy)]
 struct Options {
-    mock: bool,
-    auto_approve: bool,
+    mode: PermissionMode,
     resume: bool,
     session: bool,
 }
@@ -38,14 +34,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let workspace = env::current_dir()?;
-    let provider: Arc<dyn LlmProvider> = if options.mock {
-        Arc::new(MockProvider::new())
-    } else {
-        pithgrid_core::providers::from_env()?
-    };
+    let provider: Arc<dyn LlmProvider> = pithgrid_core::providers::from_env()?;
 
     let mut config = AgentConfig::new(&workspace);
-    config.auto_approve = options.auto_approve;
+    config.mode = options.mode;
     config.max_steps = env_usize("PITHGRID_MAX_STEPS", 12)?.max(1);
     config.prune_after_turns = env_usize(
         "PITHGRID_PRUNE_AFTER_TURNS",
@@ -148,6 +140,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut pending_approval: Option<String> = None;
+    let mut pending_question: Option<String> = None;
     let mut streamed = false;
     let mut input_closed = false;
 
@@ -163,9 +156,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let line = line.trim();
                 if line.is_empty() {
-                    if pending_approval.is_none() {
+                    if pending_approval.is_none() && pending_question.is_none() {
                         print!("> ");
                         io::stdout().flush()?;
+                    }
+                    continue;
+                }
+
+                if let Some(id) = pending_question.take() {
+                    if command_tx
+                        .send(UserCommand::Answer {
+                            id,
+                            text: line.to_string(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -273,6 +280,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         io::stdout().flush()?;
                         pending_approval = Some(id);
                     }
+                    AgentEvent::QuestionRequired { id, question, options } => {
+                        end_stream(&mut streamed);
+                        println!("[question] {question}");
+                        for (index, option) in options.iter().enumerate() {
+                            println!("  {}. {option}", index + 1);
+                        }
+                        print!("answer (number or text): ");
+                        io::stdout().flush()?;
+                        pending_question = Some(id);
+                    }
+                    AgentEvent::SubagentStarted { name } => {
+                        end_stream(&mut streamed);
+                        println!("[sub-agent] {name} started");
+                    }
+                    AgentEvent::SubagentFinished { name, summary } => {
+                        end_stream(&mut streamed);
+                        println!(
+                            "[sub-agent] {name} finished: {}",
+                            terminal_text(&summary, 2_000)
+                        );
+                    }
                     AgentEvent::Compacted { summary, removed } => {
                         end_stream(&mut streamed);
                         if removed == 0 {
@@ -307,15 +335,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn parse_args() -> Result<Options, String> {
     let mut options = Options {
-        mock: false,
-        auto_approve: false,
+        mode: PermissionMode::Ask,
         resume: false,
         session: true,
     };
-    for argument in env::args().skip(1) {
-        match argument.as_str() {
-            "--mock" => options.mock = true,
-            "--yes" | "-y" => options.auto_approve = true,
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--yes" | "-y" => options.mode = PermissionMode::Yolo,
+            "--mode" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--mode needs a value")?;
+                options.mode = PermissionMode::parse(value)?;
+            }
             "--resume" => options.resume = true,
             "--no-session" => options.session = false,
             "--help" | "-h" => {
@@ -324,6 +357,7 @@ fn parse_args() -> Result<Options, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+        index += 1;
     }
     Ok(options)
 }
@@ -332,14 +366,16 @@ fn print_help() {
     println!(
         "PithGrid stdin/stdout CLI\n\
          \n\
-         usage: pithgrid-cli [--mock] [--yes] [--resume] [--no-session]\n\
+         usage: pithgrid-cli [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session]\n\
          \n\
-         --mock        offline mock provider (no API key, no network)\n\
-         --yes         auto-approve patch_file and exec\n\
+         --mode        permission mode: ask (default), accept-edits (edits run\n\
+                       unasked, commands are approved), auto (approver agent,\n\
+                       falls back to ask), yolo (everything unasked)\n\
+         --yes         shorthand for --mode yolo\n\
          --resume      load the newest .pithgrid/sessions/*.jsonl transcript\n\
          --no-session  disable transcript recording\n\
          \n\
-         env: PITHGRID_PROVIDER=openai|anthropic|gemini|mock\n\
+         env: PITHGRID_PROVIDER=openai|anthropic|gemini\n\
               OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_MAX_TOKENS,\n\
               OPENAI_PROMPT_CACHE_KEY\n\
               ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL, ANTHROPIC_MAX_TOKENS\n\

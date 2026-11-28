@@ -1,0 +1,266 @@
+//! One-shot sub-agents. A `spawn_agent` tool call runs an isolated agent
+//! loop for a self-contained task and returns its final report as the tool
+//! output. Sub-agents cannot spawn further agents, never persist a session
+//! and cannot wait for approvals; their usage is merged into the parent's
+//! session totals.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use serde_json::Value;
+use tokio::sync::mpsc::{Receiver, Sender};
+
+use crate::agent::AgentError;
+use crate::event::{AgentEvent, UserCommand};
+use crate::llm::{ChatMessage, ChatRequest, LlmEvent, LlmProvider, ToolCall, ToolSpec, Usage};
+use crate::permissions::{decide, Decision, PermissionMode};
+use crate::tools::{ToolOutcome, ToolRegistry};
+
+/// Sub-agents work in bounded bursts; a report is due well before this.
+const MAX_STEPS: usize = 8;
+const SUBAGENT_PROMPT: &str = "You are an isolated sub-agent. Complete the task you were \
+given and reply with a concise technical report: what you found or changed, with file paths \
+and evidence. You cannot ask the user questions; state assumptions in the report instead.";
+
+/// How a sub-agent run ended.
+#[derive(Debug)]
+pub enum SubagentResult {
+    Report { outcome: ToolOutcome, usage: Usage },
+    Cancelled,
+    Quit,
+}
+
+/// Runs a sub-agent to completion. `events` receives `SubagentStarted` /
+/// `SubagentFinished`; `commands` is the parent's command channel so
+/// Cancel/Quit keep working while the sub-agent runs.
+pub async fn run(
+    provider: Arc<dyn LlmProvider>,
+    tools: &ToolRegistry,
+    mode: PermissionMode,
+    name: &str,
+    task: &str,
+    readonly: bool,
+    commands: &mut Receiver<UserCommand>,
+    events: &Sender<AgentEvent>,
+    queued: &mut VecDeque<UserCommand>,
+) -> Result<SubagentResult, AgentError> {
+    emit(
+        events,
+        AgentEvent::SubagentStarted {
+            name: name.to_string(),
+        },
+    )
+    .await?;
+
+    let system = ChatMessage::system(format!(
+        "{SUBAGENT_PROMPT}\nWorkspace: {} (relative tool paths resolve there).",
+        tools.root().display()
+    ));
+    let mut messages = vec![system, ChatMessage::user(task)];
+    let mut usage = Usage::default();
+    let mut ended: Option<SubagentResult> = None;
+    let mut report = ToolOutcome {
+        output: format!(
+            "sub-agent '{name}' reached its step limit ({MAX_STEPS}) without a report"
+        ),
+        is_error: true,
+    };
+
+    'outer: for _ in 0..MAX_STEPS {
+        let request = ChatRequest {
+            messages: messages.clone(),
+            tools: specs(readonly),
+        };
+        let mut stream = loop {
+            tokio::select! {
+                biased;
+                result = provider.stream_chat(request.clone()) => {
+                    match result {
+                        Ok(stream) => break stream,
+                        Err(error) => {
+                            report = ToolOutcome {
+                                output: format!("sub-agent LLM error: {error}"),
+                                is_error: true,
+                            };
+                            ended = Some(SubagentResult::Report {
+                                outcome: report.clone(),
+                                usage,
+                            });
+                            break 'outer;
+                        }
+                    }
+                }
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => {
+                            ended = Some(SubagentResult::Cancelled);
+                            break 'outer;
+                        }
+                        Some(UserCommand::Quit) => {
+                            ended = Some(SubagentResult::Quit);
+                            break 'outer;
+                        }
+                        Some(other) => queued.push_back(other),
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+            }
+        };
+
+        let mut text = String::new();
+        let mut partial_calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
+        let mut completed = true;
+        loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => {
+                            ended = Some(SubagentResult::Cancelled);
+                            completed = false;
+                            break;
+                        }
+                        Some(UserCommand::Quit) => {
+                            ended = Some(SubagentResult::Quit);
+                            completed = false;
+                            break;
+                        }
+                        Some(other) => queued.push_back(other),
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+                item = stream.next() => {
+                    let Some(item) = item else { break; };
+                    match item {
+                        Ok(LlmEvent::Delta(delta)) => text.push_str(&delta),
+                        Ok(LlmEvent::Usage(value)) => usage = usage.merge(value),
+                        Ok(LlmEvent::ToolCallDelta { index, id, name, arguments }) => {
+                            let call = partial_calls.entry(index).or_default();
+                            if let Some(id) = id { call.id.push_str(&id); }
+                            if let Some(name) = name { call.name.push_str(&name); }
+                            if let Some(arguments) = arguments {
+                                call.arguments.push_str(&arguments);
+                            }
+                        }
+                        Ok(LlmEvent::Done) => break,
+                        Ok(_) => {}
+                        Err(error) => {
+                            report = ToolOutcome {
+                                output: format!("sub-agent LLM stream error: {error}"),
+                                is_error: true,
+                            };
+                            completed = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !completed {
+            break 'outer;
+        }
+
+        let calls: Vec<ToolCall> = partial_calls
+            .into_iter()
+            .map(|(index, partial)| ToolCall {
+                id: if partial.id.is_empty() {
+                    format!("sub_{index}")
+                } else {
+                    partial.id
+                },
+                name: partial.name,
+                arguments: if partial.arguments.is_empty() {
+                    "{}".into()
+                } else {
+                    partial.arguments
+                },
+            })
+            .collect();
+
+        if calls.is_empty() {
+            // No tool calls: this reply is the final report.
+            let summary = text.trim().to_string();
+            report = ToolOutcome {
+                output: if summary.is_empty() {
+                    "sub-agent returned an empty report".into()
+                } else {
+                    summary
+                },
+                is_error: text.trim().is_empty(),
+            };
+            break 'outer;
+        }
+
+        messages.push(ChatMessage::assistant(text, calls.clone()));
+        for call in calls {
+            let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            let tool_outcome = if readonly && call.name == "patch_file" {
+                ToolOutcome {
+                    output: "sub-agent is read-only".into(),
+                    is_error: true,
+                }
+            } else {
+                match decide(mode, &call.name, &arguments).await {
+                    Decision::Allow => tools.execute(&call).await,
+                    Decision::Reject(reason) => ToolOutcome {
+                        output: reason,
+                        is_error: true,
+                    },
+                    // A sub-agent cannot wait for approvals; it reports the
+                    // refusal so the parent model can re-plan.
+                    Decision::AskUser | Decision::AskApprover => ToolOutcome {
+                        output: format!(
+                            "sub-agent may not run {} unattended; handle it in the main agent",
+                            call.name
+                        ),
+                        is_error: true,
+                    },
+                }
+            };
+            messages.push(ChatMessage::tool(&call.id, tool_outcome.output));
+        }
+    }
+
+    let result = match ended {
+        Some(SubagentResult::Cancelled) => SubagentResult::Cancelled,
+        Some(SubagentResult::Quit) => SubagentResult::Quit,
+        _ => SubagentResult::Report {
+            outcome: report,
+            usage,
+        },
+    };
+    let summary = match &result {
+        SubagentResult::Report { outcome, .. } => outcome.output.clone(),
+        SubagentResult::Cancelled => "cancelled by user".to_string(),
+        SubagentResult::Quit => "interrupted by user".to_string(),
+    };
+    emit(
+        events,
+        AgentEvent::SubagentFinished {
+            name: name.to_string(),
+            summary,
+        },
+    )
+    .await?;
+    Ok(result)
+}
+
+fn specs(readonly: bool) -> Vec<ToolSpec> {
+    if readonly {
+        ToolRegistry::specs_for(&["read_lines", "exec"])
+    } else {
+        ToolRegistry::specs_for(&["read_lines", "exec", "patch_file"])
+    }
+}
+
+#[derive(Debug, Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+async fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> Result<(), AgentError> {
+    events.send(event).await.map_err(|_| AgentError::EventClosed)
+}

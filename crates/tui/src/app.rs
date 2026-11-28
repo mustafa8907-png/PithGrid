@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use pithgrid_core::{AgentEvent, ChatMessage, CostUpdate, Role, ThinkingEffort};
+use pithgrid_core::{AgentEvent, ChatMessage, CostUpdate, PermissionMode, Role, ThinkingEffort, ToolCall};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -63,34 +63,22 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Esc Ctrl+C", "Leave PithGrid; Esc backs out one screen at a time"),
 ];
 
-/// How much the agent may do before it has to ask.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PermissionMode {
-    /// Every `patch_file` and `exec` call needs an approval.
-    #[default]
-    Default,
-    /// File edits run unasked; commands still need an approval.
-    AcceptEdits,
-}
-
-impl PermissionMode {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Default => Self::AcceptEdits,
-            Self::AcceptEdits => Self::Default,
-        }
-    }
-
-    fn allows(self, tool: &str) -> bool {
-        self == Self::AcceptEdits && tool == "patch_file"
-    }
-}
+/// How much the agent may do before it has to ask. The canonical definition
+/// lives in the core; the TUI only cycles the mode and auto-answers
+/// approvals the core still raised.
 
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
     pub id: String,
     pub tool: String,
     pub arguments: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuestionRequest {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +205,7 @@ pub enum Action {
     Quit,
     Cancel,
     Approve { id: String, allowed: bool },
+    Answer { id: String, text: String },
     Scroll(i32),
     FetchModels(Connection),
     ConnectProvider(Connection),
@@ -251,6 +240,7 @@ pub struct App {
     pub context_window: usize,
     entries: Vec<ChatEntry>,
     pub pending_approval: Option<ApprovalRequest>,
+    pub pending_question: Option<QuestionRequest>,
     pub overlay: Option<Overlay>,
     pub permission_mode: PermissionMode,
     pub auto_approve_session: bool,
@@ -295,8 +285,9 @@ impl App {
             context_window: DEFAULT_CONTEXT_WINDOW,
             entries: Vec::new(),
             pending_approval: None,
+            pending_question: None,
             overlay: None,
-            permission_mode: PermissionMode::Default,
+            permission_mode: PermissionMode::Ask,
             auto_approve_session: false,
             busy: false,
             follow_tail: true,
@@ -375,10 +366,75 @@ impl App {
         }
     }
 
+    /// Rebuilds chat history from the visible entries, used when restarting
+    /// the agent without a persisted session (`--no-session`).
+    pub fn visible_history(&self) -> Vec<ChatMessage> {
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                ChatEntry::User(text) => {
+                    messages.push(ChatMessage::user(text.clone()));
+                }
+                ChatEntry::Assistant { text, .. } => {
+                    messages.push(ChatMessage::assistant(text.clone(), Vec::new()));
+                }
+                // Pair each tool block with the assistant message above it so
+                // providers never see a dangling tool_use.
+                ChatEntry::Tool(block) => {
+                    let Some(output) = &block.output else {
+                        continue;
+                    };
+                    let call = ToolCall {
+                        id: block.id.clone(),
+                        name: block.name.clone(),
+                        arguments: block.arguments.to_string(),
+                    };
+                    if let Some(last) = messages
+                        .iter_mut()
+                        .rev()
+                        .find(|message| message.role == Role::Assistant)
+                    {
+                        if last
+                            .tool_calls
+                            .iter()
+                            .all(|existing| existing.id != call.id)
+                        {
+                            last.tool_calls.push(call);
+                        }
+                    }
+                    messages.push(ChatMessage::tool(block.id.clone(), output.text.clone()));
+                }
+                ChatEntry::Thinking { .. }
+                | ChatEntry::Pruned { .. }
+                | ChatEntry::Notice(_)
+                | ChatEntry::Error(_) => {}
+            }
+        }
+        messages
+    }
+
+    /// Marks in-flight entries as finished after an agent restart aborts the
+    /// current turn, so nothing keeps rendering as streaming.
+    pub fn finalize_streaming(&mut self) {
+        for entry in &mut self.entries {
+            if let ChatEntry::Assistant { streaming, .. } | ChatEntry::Thinking { streaming, .. } =
+                entry
+            {
+                *streaming = false;
+            }
+        }
+        self.busy = false;
+        self.pending_approval = None;
+        self.pending_question = None;
+        self.stop_armed = false;
+        self.stop_deadline = None;
+    }
+
     pub fn reset_chat(&mut self) {
         self.entries.clear();
         self.cost = None;
         self.pending_approval = None;
+        self.pending_question = None;
         self.busy = false;
         self.follow_tail = true;
         self.chat_scroll = 0;
@@ -493,6 +549,42 @@ impl App {
                 self.busy = true;
                 self.pending_approval = Some(ApprovalRequest { id, tool, arguments });
             }
+            AgentEvent::QuestionRequired {
+                id,
+                question,
+                options,
+            } => {
+                self.seal_streams();
+                self.busy = true;
+                self.pending_question = Some(QuestionRequest {
+                    id,
+                    question: question.clone(),
+                    options: options.clone(),
+                });
+                self.entries.push(ChatEntry::Notice(format!("? {question}")));
+                for (index, option) in options.iter().enumerate() {
+                    self.entries
+                        .push(ChatEntry::Notice(format!("  {}. {option}", index + 1)));
+                }
+                self.entries.push(ChatEntry::Notice(
+                    "type an answer or a number, Enter sends; Esc stops".into(),
+                ));
+                self.follow_tail = true;
+            }
+            AgentEvent::SubagentStarted { name } => {
+                self.seal_streams();
+                self.entries
+                    .push(ChatEntry::Notice(format!("sub-agent '{name}' started")));
+                self.follow_tail = true;
+            }
+            AgentEvent::SubagentFinished { name, summary } => {
+                self.seal_streams();
+                self.entries.push(ChatEntry::Notice(format!(
+                    "sub-agent '{name}' finished: {}",
+                    summary.lines().next().unwrap_or_default()
+                )));
+                self.follow_tail = true;
+            }
             AgentEvent::Compacted { summary, removed } => {
                 self.seal_streams();
                 self.entries.push(ChatEntry::Pruned { removed, summary });
@@ -531,6 +623,30 @@ impl App {
             }
             self.pending_approval = Some(request);
             return Action::None;
+        }
+
+        // While a question is pending: a number picks an option, typed text
+        // plus Enter answers freely, Esc stops the turn. Everything else
+        // edits the draft as usual.
+        if let Some(question) = self.pending_question.take() {
+            if let KeyCode::Char(digit) = code {
+                if let Some(index) = digit.to_digit(10).map(|d| d as usize - 1).filter(|i| *i < question.options.len() && digit != '0') {
+                    return Action::Answer {
+                        id: question.id,
+                        text: question.options[index].clone(),
+                    };
+                }
+            }
+            if code == KeyCode::Enter && !modifiers.contains(KeyModifiers::SHIFT) {
+                return Action::Answer {
+                    id: question.id,
+                    text: self.input.take(),
+                };
+            }
+            if code == KeyCode::Esc {
+                return Action::Cancel;
+            }
+            self.pending_question = Some(question);
         }
 
         if self.slash_menu_visible() {
@@ -620,18 +736,6 @@ impl App {
                 self.overlay = Some(Overlay::Shortcuts);
                 Action::None
             }
-            KeyCode::Char('t') => {
-                self.toggle_last_block();
-                Action::None
-            }
-            KeyCode::Char('[') => {
-                self.cycle_block(-1);
-                Action::None
-            }
-            KeyCode::Char(']') => {
-                self.cycle_block(1);
-                Action::None
-            }
             KeyCode::Char(character) => {
                 self.input.insert(character);
                 self.slash_dismissed = false;
@@ -717,7 +821,7 @@ impl App {
     fn cycle_permission_mode(&mut self) {
         if self.auto_approve_session {
             self.auto_approve_session = false;
-            self.permission_mode = PermissionMode::Default;
+            self.permission_mode = PermissionMode::Ask;
         } else {
             self.permission_mode = self.permission_mode.next();
         }
@@ -746,8 +850,8 @@ impl App {
                 return Some(status);
             }
         }
-        (self.provider == "mock").then(|| FooterStatus {
-            text: "Mock provider · /model connects and saves a provider".to_string(),
+        (self.provider == "not connected").then(|| FooterStatus {
+            text: "No provider connected · /model connects and saves a provider".to_string(),
             tone: FooterTone::Info,
             expires_at: None,
         })
@@ -880,7 +984,7 @@ impl App {
             }
             return;
         }
-        if self.pending_approval.is_some() {
+        if self.pending_approval.is_some() || self.pending_question.is_some() {
             return;
         }
         for character in text.chars() {
@@ -903,6 +1007,7 @@ impl App {
         let Some(target) = self
             .click_targets
             .iter()
+            .rev()
             .find(|target| target.rect.contains(position))
         else {
             return Action::None;
@@ -999,7 +1104,9 @@ impl App {
             self.chat_scroll = 0;
         } else {
             self.follow_tail = false;
-            self.chat_scroll = next as u16;
+            // Paragraph::scroll takes u16; saturate instead of wrapping on
+            // transcripts longer than u16::MAX lines.
+            self.chat_scroll = next.min(u16::MAX as u32) as u16;
         }
     }
 
@@ -1013,7 +1120,7 @@ impl App {
         } else {
             current.saturating_add(delta as u32).min(maximum)
         };
-        self.inspector_scroll = next as u16;
+        self.inspector_scroll = next.min(u16::MAX as u32) as u16;
     }
 
     pub fn scroll_overlay(&mut self, delta: i32) {
@@ -1057,24 +1164,25 @@ impl App {
 
     pub fn current_scroll(&self, total_lines: usize) -> u16 {
         let maximum = total_lines.saturating_sub(self.chat_viewport as usize);
+        let maximum = maximum.min(u16::MAX as usize) as u16;
         if self.follow_tail {
-            maximum as u16
+            maximum
         } else {
-            self.chat_scroll.min(maximum as u16)
+            self.chat_scroll.min(maximum)
         }
     }
 
     /// Left side of the composer status row: the permission mode and what
     /// Shift+Tab switches to.
-    pub fn permission_hint(&self) -> &'static str {
+    pub fn permission_hint(&self) -> String {
         if self.auto_approve_session {
-            "Auto-approve all Shift+Tab to Default"
-        } else {
-            match self.permission_mode {
-                PermissionMode::Default => "Default Shift+Tab to Accept Edits",
-                PermissionMode::AcceptEdits => "Accept Edits Shift+Tab to Default",
-            }
+            return "Auto-approve all Shift+Tab to Ask".into();
         }
+        format!(
+            "{} Shift+Tab to {}",
+            self.permission_mode.label(),
+            self.permission_mode.next().label()
+        )
     }
 
     /// Right side of the composer status row.
@@ -1090,6 +1198,9 @@ impl App {
         }
         if self.pending_approval.is_some() {
             return format!("approval required{cost}");
+        }
+        if self.pending_question.is_some() {
+            return format!("question pending — type an answer{cost}");
         }
         if self.busy {
             return format!("{} working{cost}", self.spinner());
@@ -2300,6 +2411,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plain_t_bracket_and_bracket_type_into_the_composer() {
+        let mut app = App::new("mock", "mock", 0, None);
+        for character in "test[2]".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert_eq!(app.input.text(), "test[2]");
+        // Ctrl bindings still work.
+        app.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn clicks_pick_the_topmost_target() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.overlay = Some(Overlay::Shortcuts);
+        // Overlapping rects: the last-drawn (top-most) target must win.
+        app.click_targets.push(ClickTarget {
+            rect: Rect::new(0, 0, 10, 10),
+            action: ClickAction::ToggleBlock("bottom".into()),
+        });
+        app.click_targets.push(ClickTarget {
+            rect: Rect::new(0, 0, 10, 10),
+            action: ClickAction::CloseOverlay,
+        });
+        app.handle_mouse_click(5, 5);
+        assert!(app.overlay.is_none(), "top-most target should win");
+    }
+
+    #[test]
+    fn visible_history_pairs_tool_outputs_with_their_calls() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.entries.push(ChatEntry::User("run".into()));
+        app.entries.push(ChatEntry::Assistant {
+            text: "ok".into(),
+            streaming: false,
+        });
+        app.entries.push(ChatEntry::Tool(ToolBlock {
+            id: "call_1".into(),
+            name: "exec".into(),
+            arguments: json!({"cmd":"ls"}),
+            output: Some(ToolOutput {
+                text: "a\nb".into(),
+                is_error: false,
+            }),
+            expanded: false,
+        }));
+        let history = app.visible_history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].tool_calls.len(), 1);
+        assert_eq!(history[1].tool_calls[0].id, "call_1");
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
     fn page_keys_follow_the_visible_transcript_height() {
         let mut app = App::new("mock", "mock", 0, None);
         app.chat_viewport = 9;
@@ -2315,11 +2479,15 @@ mod tests {
 
     #[test]
     fn transient_footer_expires_on_tick() {
-        let mut app = App::new("mock", "mock", 0, None);
+        let mut app = App::new("not connected", "-", 0, None);
         app.set_footer("Tmux detected", FooterTone::Info, Some(Duration::ZERO));
         app.tick();
         assert!(app.footer.is_none());
-        assert!(app.footer_status().unwrap().text.contains("Mock provider"));
+        assert!(app
+            .footer_status()
+            .unwrap()
+            .text
+            .contains("No provider connected"));
     }
 
     #[test]
@@ -2424,6 +2592,45 @@ mod tests {
         assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::None);
         assert!(app.stop_armed);
         assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::Cancel);
+    }
+
+    #[test]
+    fn pending_question_answers_with_option_or_text() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::QuestionRequired {
+            id: "q1".into(),
+            question: "Which file?".into(),
+            options: vec!["a.rs".into(), "b.rs".into()],
+        });
+        assert!(app.pending_question.is_some());
+        assert!(app.status_text().contains("question pending"));
+
+        // A number picks the matching option.
+        assert_eq!(
+            app.handle_key(KeyCode::Char('2'), KeyModifiers::NONE),
+            Action::Answer {
+                id: "q1".into(),
+                text: "b.rs".into()
+            }
+        );
+        assert!(app.pending_question.is_none());
+
+        // Typed text is sent with Enter.
+        app.handle_event(AgentEvent::QuestionRequired {
+            id: "q2".into(),
+            question: "Why?".into(),
+            options: Vec::new(),
+        });
+        for character in "because".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::Answer {
+                id: "q2".into(),
+                text: "because".into()
+            }
+        );
     }
 
     #[test]
@@ -2652,19 +2859,28 @@ mod tests {
     #[test]
     fn shift_tab_cycles_permission_modes() {
         let mut app = App::new("mock", "mock", 0, None);
-        assert_eq!(app.permission_hint(), "Default Shift+Tab to Accept Edits");
+        assert_eq!(app.permission_hint(), "Ask Shift+Tab to Accept Edits");
         assert!(!app.auto_approves("patch_file"));
 
         app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
-        assert_eq!(app.permission_hint(), "Accept Edits Shift+Tab to Default");
+        assert_eq!(app.permission_hint(), "Accept Edits Shift+Tab to Auto");
         assert!(app.auto_approves("patch_file"));
         assert!(!app.auto_approves("exec"));
 
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.permission_hint(), "Auto Shift+Tab to Yolo");
+        assert!(!app.auto_approves("exec"));
+
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.permission_hint(), "Yolo Shift+Tab to Ask");
+        assert!(app.auto_approves("exec"));
+        assert!(app.auto_approves("patch_file"));
+
         app.auto_approve_session = true;
-        assert_eq!(app.permission_hint(), "Auto-approve all Shift+Tab to Default");
+        assert_eq!(app.permission_hint(), "Auto-approve all Shift+Tab to Ask");
         app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
         assert!(!app.auto_approve_session);
-        assert_eq!(app.permission_mode, PermissionMode::Default);
+        assert_eq!(app.permission_mode, PermissionMode::Ask);
     }
 
     #[test]

@@ -40,9 +40,7 @@ Paths are canonicalized and confined to the workspace. `patch_file` and `exec` e
 - `openai.rs` — OpenAI-compatible `/chat/completions` SSE. Supports `prompt_cache_key` via `OPENAI_PROMPT_CACHE_KEY` (or `PITHGRID_PROMPT_CACHE_KEY`).
 - `anthropic.rs` — Anthropic Messages API SSE. Automatically adds `cache_control: {"type":"ephemeral"}` to the system block and the last tool definition, and reports `cache_read_input_tokens` / `cache_creation_input_tokens` for cost accounting.
 - `gemini.rs` — Google Gemini `streamGenerateContent?alt=sse`, including function calls, function responses and cached-token usage.
-- `MockProvider` runs offline.
-
-`PITHGRID_PROVIDER=openai|anthropic|gemini|mock` selects the adapter; the default is `openai`. Each adapter reads its own base URL, key, model and token-limit variables, so switching providers does not change the agent loop.
+`PITHGRID_PROVIDER=openai|anthropic|gemini` selects the adapter; the default is `openai`. Each adapter reads its own base URL, key, model and token-limit variables, so switching providers does not change the agent loop.
 
 ## Sessions and compaction
 
@@ -59,7 +57,7 @@ cargo install --path .
 pithgrid
 ```
 
-Without an API key `pithgrid` starts offline on the mock provider; `/model` connects Claude, ChatGPT, Gemini or a local OpenAI-compatible endpoint from inside the TUI. A connected provider, model, base URL, thinking effort and API key are saved to `.pithgrid/provider.json` and restored on the next launch. On Linux/macOS that file is created with mode `0600`; `.pithgrid/` is git-ignored. Environment variables below are read at startup and take precedence over the saved provider.
+Without a connected provider `pithgrid` starts idle; `/model` connects Claude, ChatGPT, Gemini or a local OpenAI-compatible endpoint from inside the TUI. A connected provider, model, base URL, thinking effort and API key are saved to `.pithgrid/provider.json` and restored on the next launch. On Linux/macOS that file is created with mode `0600`; `.pithgrid/` is git-ignored. A saved `.pithgrid/provider.json` takes precedence over the environment variables below.
 
 Linux and Tmux are supported. The inline viewport is clamped to the terminal height, resize events are handled, PageUp/PageDown scroll by one visible transcript page, and Tmux shows a short compatibility hint below the composer. In Tmux copy mode, use the Tmux prefix followed by PageUp/PageDown; outside copy mode the keys go directly to PithGrid.
 
@@ -70,7 +68,7 @@ PithGrid checks crates.io in the background after launch and shows an animated s
 The stdin/stdout client:
 
 ```sh
-cargo run -p pithgrid-cli -- --mock
+cargo run -p pithgrid-cli -- --resume
 ```
 
 Against an OpenAI-compatible endpoint:

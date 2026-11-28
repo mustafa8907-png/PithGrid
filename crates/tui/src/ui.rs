@@ -114,7 +114,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     index += 1;
     render_context_row(frame, chunks[index], app);
 
-    if app.overlay.is_some() || app.pending_approval.is_some() {
+    if app.overlay.is_some() || app.pending_approval.is_some() || app.pending_question.is_some() {
         dim_backdrop(frame);
     }
     if app.slash_menu_visible() {
@@ -125,6 +125,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     if let Some(request) = app.pending_approval.clone() {
         render_approval(frame, area, &request, app);
+    }
+    if let Some(request) = app.pending_question.clone() {
+        render_question(frame, area, &request, app);
     }
 }
 
@@ -396,7 +399,9 @@ fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
     if matches.is_empty() {
         return;
     }
-    let height = (matches.len() as u16 + 1).min(input_area.y + input_area.height);
+    // The menu opens above the composer, so its height is bounded by the
+    // rows between the top of the screen and the input row.
+    let height = (matches.len() as u16 + 1).min(input_area.y);
     if height < 2 {
         return;
     }
@@ -889,8 +894,45 @@ fn render_approval(frame: &mut Frame<'_>, area: Rect, request: &crate::app::Appr
     }
 }
 
-fn centered_rect(area: Rect, percent_x: u16, height: u16) -> Rect {
-    let width = ((area.width as u32 * percent_x as u32 / 100) as u16).min(area.width).max(10);
+/// Modal for a pending `ask_user` question: the question, numbered options,
+/// and a hint that typed text is also accepted.
+fn render_question(frame: &mut Frame<'_>, area: Rect, request: &crate::app::QuestionRequest, app: &mut App) {
+    let mut lines: Vec<String> = vec![request.question.clone(), String::new()];
+    for (index, option) in request.options.iter().enumerate() {
+        lines.push(format!("{}. {option}", index + 1));
+    }
+    if !request.options.is_empty() {
+        lines.push(String::new());
+    }
+    lines.push("type an answer or a number · Enter sends · Esc stops".into());
+
+    let modal = centered_rect(area, 76, lines.len() as u16 + 3);
+    app.modal_area = modal;
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(ACCENT))
+        .padding(Padding::new(2, 2, 1, 1));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    let text: Vec<Line<'_>> = lines
+        .iter()
+        .map(|line| {
+            let style = if line.starts_with("type an answer") {
+                Style::default().fg(DIM)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            Line::from(Span::styled(line.clone(), style))
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(text).wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn centered_rect(area: Rect, percent_x: u16, height: u16) -> Rect {    let width = ((area.width as u32 * percent_x as u32 / 100) as u16).min(area.width).max(10);
     let height = height.min(area.height).max(3);
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -1081,7 +1123,7 @@ mod tests {
         assert!(text.contains("PithGrid CLI"), "branding missing");
         assert!(text.contains("Tips for getting started"), "tips box missing");
         assert!(text.contains("? for shortcuts"), "hint row missing");
-        assert!(text.contains("Default Shift+Tab to Accept Edits"), "permission row missing");
+        assert!(text.contains("Ask Shift+Tab to Accept Edits"), "permission row missing");
         assert!(text.contains("Type your message or @path/to/file"), "placeholder missing");
         assert!(text.contains("mock Model · ctx"), "context row missing");
         assert!(text.contains("/tmp/demo"), "working directory missing");

@@ -103,7 +103,7 @@ impl GeminiProvider {
         }
         if config.api_key.is_none() && base.contains("googleapis.com") {
             return Err(LlmError::Config(
-                "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set; use --mock for an offline session"
+                "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set; run /model in the TUI to connect a provider"
                     .into(),
             ));
         }

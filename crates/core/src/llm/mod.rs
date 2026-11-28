@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-pub mod mock;
 pub mod openai;
+pub mod unconfigured;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,6 +49,12 @@ pub enum Role {
 pub struct ChatMessage {
     pub role: Role,
     pub content: Option<String>,
+    #[serde(default)]
+    /// Reasoning text (Anthropic extended thinking), kept so signed thinking
+    /// blocks can be replayed on the next request.
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub thinking_signature: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
 }
@@ -66,6 +72,8 @@ impl ChatMessage {
         Self {
             role: Role::Tool,
             content: Some(content.into()),
+            thinking: None,
+            thinking_signature: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
         }
@@ -76,6 +84,8 @@ impl ChatMessage {
         Self {
             role: Role::Assistant,
             content: (!content.is_empty()).then_some(content),
+            thinking: None,
+            thinking_signature: None,
             tool_calls,
             tool_call_id: None,
         }
@@ -85,6 +95,8 @@ impl ChatMessage {
         Self {
             role,
             content: Some(content.into()),
+            thinking: None,
+            thinking_signature: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -153,6 +165,8 @@ pub enum LlmEvent {
     Delta(String),
     /// Provider reasoning/thinking text delta.
     Thinking(String),
+    /// Signature for a thinking block (Anthropic), required to replay it.
+    ThinkingSignature(String),
     ToolCallDelta {
         index: usize,
         id: Option<String>,
