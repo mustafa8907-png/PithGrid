@@ -188,10 +188,7 @@ impl ToolRegistry {
         };
 
         #[cfg(unix)]
-        {
-            use tokio::process::CommandExt;
-            command.process_group(0);
-        }
+        command.process_group(0);
         command
             .current_dir(&self.root)
             .kill_on_drop(true)
