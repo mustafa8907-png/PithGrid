@@ -9,7 +9,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode},
 };
 
-/// Screen row just below the inline viewport. The shell prompt must resume
+/// Screen row just below the TUI viewport. The shell prompt must resume
 /// there, even after a panic, instead of landing on top of the last frame.
 static VIEWPORT_BOTTOM: AtomicU16 = AtomicU16::new(0);
 
@@ -20,8 +20,8 @@ pub fn record_viewport_bottom(row: u16) {
 pub struct TerminalGuard;
 
 impl TerminalGuard {
-    /// Takes over the terminal in place: no alternate screen, so everything
-    /// scrolled above the viewport stays in the terminal history.
+    /// Takes over the terminal in place: no alternate screen and no external
+    /// terminal window. The TUI starts at the top of the terminal.
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let setup = (|| -> io::Result<()> {

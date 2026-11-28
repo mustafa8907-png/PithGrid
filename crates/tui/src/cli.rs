@@ -6,7 +6,7 @@ use pithgrid_core::{
     Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing, RepoMap,
     Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider, UserCommand,
 };
-use ratatui::{backend::CrosstermBackend, Terminal, TerminalOptions, Viewport};
+use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -14,10 +14,6 @@ use crate::{
     providers::Connection,
     terminal, ui, update,
 };
-
-/// Rows the client occupies inside the current terminal. Everything above
-/// stays in the scrollback history.
-const INLINE_HEIGHT: u16 = 22;
 
 const HELP: &str = "PithGrid TUI commands:\n\
   /about      show version and workspace information\n\
@@ -227,20 +223,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let (fetch_tx, mut fetch_rx) = mpsc::channel::<Result<Vec<String>, String>>(1);
     terminal::install_panic_hook();
-    // Inline viewport: the UI takes over the rows below the cursor and never
-    // touches the alternate screen, so the shell history above survives.
-    let rows = crossterm::terminal::size()
-        .map(|(_, rows)| rows)
-        .unwrap_or(24);
-    let reserved_rows = if app.tmux { 4 } else { 2 };
-    let inline_height = INLINE_HEIGHT.min(rows.saturating_sub(reserved_rows)).max(8);
+    // Fullscreen viewport: stay in this terminal, start at the top, and use the
+    // whole TUI area without opening an external terminal or alternate screen.
     let _terminal_guard = terminal::TerminalGuard::enter()?;
-    let mut terminal = Terminal::with_options(
-        CrosstermBackend::new(std::io::stdout()),
-        TerminalOptions {
-            viewport: Viewport::Inline(inline_height),
-        },
-    )?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    terminal.clear()?;
     let mut key_events = EventStream::new();
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(120));
 

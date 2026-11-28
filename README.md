@@ -59,7 +59,7 @@ pithgrid
 
 Without a connected provider `pithgrid` starts idle; `/model` connects Claude, ChatGPT, Gemini or a local OpenAI-compatible endpoint from inside the TUI. A connected provider, model, base URL, thinking effort and API key are saved to `.pithgrid/provider.json` and restored on the next launch. On Linux/macOS that file is created with mode `0600`; `.pithgrid/` is git-ignored. A saved `.pithgrid/provider.json` takes precedence over the environment variables below.
 
-Linux and Tmux are supported. The inline viewport is clamped to the terminal height, resize events are handled, PageUp/PageDown scroll by one visible transcript page, and Tmux shows a short compatibility hint below the composer. In Tmux copy mode, use the Tmux prefix followed by PageUp/PageDown; outside copy mode the keys go directly to PithGrid.
+Linux and Tmux are supported. The TUI uses the full terminal in place, starts at the top, and does not open an external terminal or alternate screen; resize events are handled, PageUp/PageDown scroll by one visible transcript page, and Tmux shows a short compatibility hint below the composer. In Tmux copy mode, use the Tmux prefix followed by PageUp/PageDown; outside copy mode the keys go directly to PithGrid.
 
 ## Updates
 
