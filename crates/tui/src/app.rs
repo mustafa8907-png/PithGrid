@@ -44,6 +44,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
+    ("/update", "Check for and install the latest PithGrid release"),
     ("/thinking", "Select thinking effort"),
     ("/quit", "Exit PithGrid"),
     ("/q", "Exit PithGrid"),
@@ -223,6 +224,21 @@ pub enum Action {
     SetThinking(Option<ThinkingEffort>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FooterTone {
+    Info,
+    Working,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct FooterStatus {
+    pub text: String,
+    pub tone: FooterTone,
+    pub expires_at: Option<Instant>,
+}
+
 pub struct App {
     pub provider: String,
     pub model: String,
@@ -252,6 +268,8 @@ pub struct App {
     pub inspector_width: u16,
     pub inspector_persistent: bool,
     pub animation_frame: u64,
+    pub footer: Option<FooterStatus>,
+    pub tmux: bool,
     pub stop_armed: bool,
     stop_deadline: Option<Instant>,
     slash_selected: usize,
@@ -294,6 +312,8 @@ impl App {
             inspector_width: 40,
             inspector_persistent: false,
             animation_frame: 0,
+            footer: None,
+            tmux: false,
             stop_armed: false,
             stop_deadline: None,
             slash_selected: 0,
@@ -651,8 +671,8 @@ impl App {
                 self.input.end();
                 Action::None
             }
-            KeyCode::PageUp => Action::Scroll(-10),
-            KeyCode::PageDown => Action::Scroll(10),
+            KeyCode::PageUp => Action::Scroll(-self.page_step()),
+            KeyCode::PageDown => Action::Scroll(self.page_step()),
             KeyCode::Tab => {
                 self.cycle_block(1);
                 Action::None
@@ -702,8 +722,46 @@ impl App {
         }
     }
 
+    pub fn set_footer(
+        &mut self,
+        text: impl Into<String>,
+        tone: FooterTone,
+        ttl: Option<Duration>,
+    ) {
+        self.footer = Some(FooterStatus {
+            text: text.into(),
+            tone,
+            expires_at: ttl.map(|duration| Instant::now() + duration),
+        });
+    }
+
+    pub fn footer_status(&self) -> Option<FooterStatus> {
+        if let Some(status) = &self.footer {
+            if status.expires_at.map_or(true, |deadline| Instant::now() < deadline) {
+                let mut status = status.clone();
+                if status.tone == FooterTone::Working {
+                    status.text = format!("{} {}", self.spinner(), status.text);
+                }
+                return Some(status);
+            }
+        }
+        (self.provider == "mock").then(|| FooterStatus {
+            text: "Mock provider · /model connects and saves a provider".to_string(),
+            tone: FooterTone::Info,
+            expires_at: None,
+        })
+    }
+
     pub fn tick(&mut self) {
         self.animation_frame = self.animation_frame.wrapping_add(1);
+        if self
+            .footer
+            .as_ref()
+            .and_then(|status| status.expires_at)
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.footer = None;
+        }
         if self
             .stop_deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -915,6 +973,10 @@ impl App {
         let (next, action) = self.handle_overlay(overlay, code, KeyModifiers::NONE);
         self.overlay = next;
         action
+    }
+
+    fn page_step(&self) -> i32 {
+        self.chat_viewport.saturating_sub(1).max(1) as i32
     }
 
     pub fn scroll_chat(&mut self, delta: i32) {
@@ -2235,6 +2297,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn page_keys_follow_the_visible_transcript_height() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.chat_viewport = 9;
+        assert_eq!(
+            app.handle_key(KeyCode::PageUp, KeyModifiers::NONE),
+            Action::Scroll(-8)
+        );
+        assert_eq!(
+            app.handle_key(KeyCode::PageDown, KeyModifiers::NONE),
+            Action::Scroll(8)
+        );
+    }
+
+    #[test]
+    fn transient_footer_expires_on_tick() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.set_footer("Tmux detected", FooterTone::Info, Some(Duration::ZERO));
+        app.tick();
+        assert!(app.footer.is_none());
+        assert!(app.footer_status().unwrap().text.contains("Mock provider"));
+    }
 
     #[test]
     fn streams_thinking_and_tokens_into_separate_blocks() {

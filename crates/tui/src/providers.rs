@@ -1,17 +1,25 @@
-use std::{env, sync::Arc, time::Duration};
+use std::{env, fs, io::Write, path::Path, sync::Arc, time::Duration};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use pithgrid_core::{
     AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, OpenAiConfig,
     OpenAiProvider, ThinkingEffort,
 };
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderKind {
+    #[serde(rename = "claude")]
     Claude,
+    #[serde(rename = "chatgpt")]
     ChatGpt,
+    #[serde(rename = "gemini")]
     Gemini,
+    #[serde(rename = "openai-compatible")]
     OpenAiCompat,
 }
 
@@ -55,7 +63,7 @@ impl ProviderKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub kind: ProviderKind,
     pub name: String,
@@ -81,12 +89,9 @@ impl Connection {
                 "ANTHROPIC_MODEL",
                 None,
             ),
-            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => (
-                "OPENAI_API_KEY",
-                "OPENAI_BASE_URL",
-                "OPENAI_MODEL",
-                None,
-            ),
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
+                ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", None)
+            }
             ProviderKind::Gemini => (
                 "GEMINI_API_KEY",
                 "GEMINI_BASE_URL",
@@ -106,6 +111,13 @@ impl Connection {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| kind.default_model().to_string());
+        // A keyless connection to the provider's public endpoint cannot work,
+        // so report "unconfigured" and let /model build the connection instead.
+        if api_key.trim().is_empty()
+            && base_url.trim().trim_end_matches('/') == kind.default_base_url()
+        {
+            return None;
+        }
         let thinking_effort = env::var("PITHGRID_THINKING_EFFORT")
             .ok()
             .and_then(|value| ThinkingEffort::from_config(&value).ok().flatten());
@@ -117,6 +129,31 @@ impl Connection {
             model,
             thinking_effort,
         })
+    }
+
+    pub fn load(workspace: &Path) -> Option<Self> {
+        let path = workspace.join(".pithgrid/provider.json");
+        let json = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn save(&self, workspace: &Path) -> Result<(), String> {
+        let directory = workspace.join(".pithgrid");
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let path = directory.join("provider.json");
+        let payload = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&path).map_err(|error| error.to_string())?;
+        file.write_all(&payload)
+            .map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     pub fn provider(&self) -> Result<Arc<dyn LlmProvider>, String> {
@@ -182,6 +219,7 @@ impl Connection {
     }
 
     pub async fn fetch_models(&self) -> Result<Vec<String>, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -276,6 +314,38 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn saved_connection_round_trips_with_private_unix_permissions() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace = env::temp_dir().join(format!(
+            "pithgrid-provider-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&workspace).unwrap();
+        let connection = Connection {
+            kind: ProviderKind::OpenAiCompat,
+            name: "Local".into(),
+            api_key: "test-key".into(),
+            base_url: "http://localhost:11434/v1".into(),
+            model: "local-model".into(),
+            thinking_effort: Some(ThinkingEffort::High),
+        };
+        connection.save(&workspace).unwrap();
+        assert_eq!(Connection::load(&workspace), Some(connection));
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(workspace.join(".pithgrid/provider.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        fs::remove_dir_all(workspace).unwrap();
+    }
 
     #[test]
     fn builds_provider_model_urls() {

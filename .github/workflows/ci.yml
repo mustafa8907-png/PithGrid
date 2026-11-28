@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ubuntu:
+    name: Ubuntu build, tests and Tmux smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ca-certificates tmux
+      - name: Test
+        run: cargo test --workspace --all-targets --locked
+      - name: Build release binaries
+        run: cargo build --workspace --bins --release --locked
+      - name: Check command-line help
+        run: |
+          ./target/release/pithgrid --help
+          ./target/release/pith --help >/dev/null
+      - name: Smoke test inside Tmux
+        shell: bash
+        run: |
+          tmux new-session -d -s pithgrid-ci 'cd "$GITHUB_WORKSPACE" && PITHGRID_PROVIDER=mock ./target/release/pithgrid --no-session'
+          sleep 1
+          tmux capture-pane -p -t pithgrid-ci | tee tmux-output.txt
+          grep -q "Tmux detected" tmux-output.txt
+          tmux send-keys -t pithgrid-ci PPage NPage
+          sleep 1
+          tmux has-session -t pithgrid-ci
+          tmux send-keys -t pithgrid-ci C-c
+          sleep 1
+          tmux kill-session -t pithgrid-ci || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ubuntu-tmux-output
+          path: tmux-output.txt
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Test
+        run: cargo test --workspace --all-targets --locked
+      - name: Build release binaries
+        run: cargo build --workspace --bins --release --locked
+      - name: Check command-line help
+        run: |
+          .\target\release\pithgrid.exe --help
+          .\target\release\pith.exe --help | Out-Null

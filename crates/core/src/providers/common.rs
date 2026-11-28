@@ -8,6 +8,7 @@ use crate::llm::LlmError;
 /// bounded connect timeout and no implicit retries (the agent loop owns retry
 /// policy so token/cost accounting stays deterministic).
 pub(crate) fn http_client() -> Result<Client, LlmError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .user_agent("pithgrid/0.1")

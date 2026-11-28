@@ -49,6 +49,10 @@ impl Drop for TerminalGuard {
 }
 
 pub fn install_panic_hook() {
+    let _ = ctrlc::set_handler(|| {
+        let _ = restore_terminal();
+        std::process::exit(130);
+    });
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = restore_terminal();

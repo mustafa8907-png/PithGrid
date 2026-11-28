@@ -330,9 +330,9 @@ fn parse_args() -> Result<Options, String> {
 
 fn print_help() {
     println!(
-        "PithGrid CLI\n\
+        "PithGrid stdin/stdout CLI\n\
          \n\
-         usage: pithgrid [--mock] [--yes] [--resume] [--no-session]\n\
+         usage: pithgrid-cli [--mock] [--yes] [--resume] [--no-session]\n\
          \n\
          --mock        offline mock provider (no API key, no network)\n\
          --yes         auto-approve patch_file and exec\n\

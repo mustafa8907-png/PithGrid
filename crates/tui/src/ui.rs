@@ -14,8 +14,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     app::{
-        approval_preview, App, ClickAction, ClickTarget, ModelModal, Overlay, PRODUCT_NAME,
-        SHORTCUTS, SLASH_COMMANDS, ACCENT,
+        approval_preview, App, ClickAction, ClickTarget, FooterTone, ModelModal, Overlay,
+        PRODUCT_NAME, SHORTCUTS, SLASH_COMMANDS, ACCENT,
     },
     input::InputEditor,
     providers::ProviderKind,
@@ -60,6 +60,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     let compact = area.height < 16;
     let input_height = app.input_line_count().clamp(1, 3) as u16;
+    let footer = app.footer_status();
     let mut constraints = vec![Constraint::Length(if compact { 1 } else { 6 })];
     constraints.push(Constraint::Min(1)); // transcript
     if !compact {
@@ -68,6 +69,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     constraints.push(Constraint::Length(1)); // rule above the composer
     constraints.push(Constraint::Length(1)); // permission mode + status
     constraints.push(Constraint::Length(input_height)); // message input
+    if footer.is_some() {
+        constraints.push(Constraint::Length(1)); // transient status below the composer
+    }
     constraints.push(Constraint::Length(1)); // rule below the composer
     constraints.push(Constraint::Length(1)); // model · ctx · directory
     let chunks = Layout::default()
@@ -102,6 +106,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let input_area = chunks[index];
     render_input(frame, input_area, app);
     index += 1;
+    if let Some(status) = footer {
+        render_footer(frame, chunks[index], &status);
+        index += 1;
+    }
     render_rule(frame, chunks[index]);
     index += 1;
     render_context_row(frame, chunks[index], app);
@@ -258,6 +266,22 @@ fn render_status_row(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Rect { x: area.right().saturating_sub(right_width), width: right_width, ..area },
         );
     }
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, status: &crate::app::FooterStatus) {
+    let color = match status.tone {
+        FooterTone::Info => DIM,
+        FooterTone::Working => ACCENT,
+        FooterTone::Success => Color::Green,
+        FooterTone::Error => Color::Red,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            status.text.as_str(),
+            Style::default().fg(color),
+        ))),
+        area,
+    );
 }
 
 fn render_input(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
@@ -901,20 +925,25 @@ fn short_dir(path: &str, max_width: usize) -> String {
         .or_else(|_| std::env::var("USERPROFILE"))
         .ok()
         .filter(|home| !home.is_empty());
-    let display = match &home {
-        Some(home)
-            if path.len() >= home.len()
-                && path[..home.len()].eq_ignore_ascii_case(home) =>
-        {
-            format!("~{}", path[home.len()..].replace('\\', "/"))
-        }
-        _ => path.replace('\\', "/"),
-    };
+    let display = collapse_home(path, home.as_deref());
     let display = if display.is_empty() { "~".to_string() } else { display };
     if display.width() <= max_width {
         return display;
     }
     truncate_with_ellipsis(&display, max_width)
+}
+
+fn collapse_home(path: &str, home: Option<&str>) -> String {
+    match home {
+        Some(home)
+            if path
+                .get(..home.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(home)) =>
+        {
+            format!("~{}", path[home.len()..].replace('\\', "/"))
+        }
+        _ => path.replace('\\', "/"),
+    }
 }
 
 fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
@@ -939,6 +968,12 @@ mod tests {
 
     use super::*;
     use crate::app::App;
+
+    #[test]
+    fn home_collapse_handles_unicode_paths_without_panicking() {
+        assert_eq!(collapse_home("/home/ışık/project", Some("/home/ışık")), "~/project");
+        assert_eq!(collapse_home("/home/ışık/project", Some("/home/i")), "/home/ışık/project");
+    }
 
     fn draw_once(terminal: &mut Terminal<TestBackend>, app: &mut App) {
         terminal.draw(|frame| draw(frame, app)).unwrap();
@@ -1114,8 +1149,7 @@ mod tests {
         }
         draw_once(&mut terminal, &mut app);
         let buffer = terminal.backend().buffer();
-        // Composer row of the 22-row inline frame.
-        let row = 24 - 3;
+        let row = (0..24).rev().find(|row| buffer[(0, *row)].symbol() == ">").unwrap();
         assert_eq!(buffer[(0, row)].symbol(), ">");
         assert_eq!(buffer[(2, row)].symbol(), "h");
         assert_eq!(buffer[(3, row)].symbol(), "i");

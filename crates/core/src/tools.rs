@@ -187,6 +187,11 @@ impl ToolRegistry {
             command
         };
 
+        #[cfg(unix)]
+        {
+            use tokio::process::CommandExt;
+            command.process_group(0);
+        }
         command
             .current_dir(&self.root)
             .kill_on_drop(true)
@@ -195,11 +200,21 @@ impl ToolRegistry {
         let child = command
             .spawn()
             .map_err(|error| format!("spawn failed: {error}"))?;
+        #[cfg(unix)]
+        let child_pid = child.id();
 
         let output = match timeout(self.exec_timeout, child.wait_with_output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => return Err(format!("exec failed: {error}")),
             Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    let _ = Command::new("kill")
+                        .arg("-KILL")
+                        .arg(format!("-{pid}"))
+                        .status()
+                        .await;
+                }
                 return Err(format!(
                     "exec timed out after {}s",
                     self.exec_timeout.as_secs()

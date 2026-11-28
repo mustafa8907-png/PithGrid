@@ -6,7 +6,8 @@ A small, UI-independent coding-agent core in Rust. The core owns the model loop 
 
 ```text
 crates/core/     pithgrid-core: agent loop, LLM providers, tools, event protocol
-crates/cli/      pithgrid-cli: thin interactive client (binary: pithgrid)
+crates/cli/      pithgrid-cli: thin interactive client (binary: pithgrid-cli)
+crates/tui/      pithgrid: the terminal app (package root, binaries: pithgrid, pith)
 ```
 
 `pithgrid-core` has no CLI/TUI dependency. Its public boundary is:
@@ -50,6 +51,23 @@ Every session is appended line by line to `.pithgrid/sessions/<id>.jsonl` as JSO
 `/compact` (or `UserCommand::Compact`) asks the model for a concise technical summary of the whole transcript, replaces the conversation with that summary, and keeps the system message/repo map intact. A `compact` record is appended to the session, so replay applies the same reset. Token usage and cache costs for the summary request are reported through the normal `CostUpdate` event.
 
 ## Run
+
+Install the terminal app (it lands in `~/.cargo/bin` as `pithgrid`, with `pith` as an alias):
+
+```sh
+cargo install --path .
+pithgrid
+```
+
+Without an API key `pithgrid` starts offline on the mock provider; `/model` connects Claude, ChatGPT, Gemini or a local OpenAI-compatible endpoint from inside the TUI. A connected provider, model, base URL, thinking effort and API key are saved to `.pithgrid/provider.json` and restored on the next launch. On Linux/macOS that file is created with mode `0600`; `.pithgrid/` is git-ignored. Environment variables below are read at startup and take precedence over the saved provider.
+
+Linux and Tmux are supported. The inline viewport is clamped to the terminal height, resize events are handled, PageUp/PageDown scroll by one visible transcript page, and Tmux shows a short compatibility hint below the composer. In Tmux copy mode, use the Tmux prefix followed by PageUp/PageDown; outside copy mode the keys go directly to PithGrid.
+
+## Updates
+
+PithGrid checks crates.io in the background after launch and shows an animated status below the composer while an update is downloaded and built. Run `/update` to check manually, or `pithgrid --upgrade` to update from the command line without opening the TUI. Updates are staged through `cargo install` and replace both `pithgrid` and `pith` after the running process exits.
+
+The stdin/stdout client:
 
 ```sh
 cargo run -p pithgrid-cli -- --mock
