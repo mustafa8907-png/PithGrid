@@ -35,7 +35,7 @@ impl PermissionMode {
             Self::Ask => "Ask",
             Self::AcceptEdits => "Accept Edits",
             Self::Auto => "Auto",
-            Self::Yolo => "Yolo",
+            Self::Yolo => "YOLO",
         }
     }
 

@@ -61,10 +61,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let compact = area.height < 16;
     let input_height = app.input_line_count().clamp(1, 3) as u16;
     let footer = app.footer_status();
+    let approval = app.pending_approval.clone();
+    let approval_height = approval
+        .as_ref()
+        .map(|request| approval_panel_height(request, app))
+        .unwrap_or(0);
     let mut constraints = vec![Constraint::Length(if compact { 1 } else { 6 })];
     constraints.push(Constraint::Min(1)); // transcript
     if !compact {
         constraints.push(Constraint::Length(1)); // "? for shortcuts"
+    }
+    if approval.is_some() {
+        constraints.push(Constraint::Length(approval_height)); // inline approval
     }
     constraints.push(Constraint::Length(1)); // rule above the composer
     constraints.push(Constraint::Length(1)); // permission mode + status
@@ -99,6 +107,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         render_shortcut_hint(frame, chunks[index], app);
         index += 1;
     }
+    if let Some(request) = approval.as_ref() {
+        render_approval_inline(frame, chunks[index], request, app);
+        index += 1;
+    }
     render_rule(frame, chunks[index]);
     index += 1;
     render_status_row(frame, chunks[index], app);
@@ -114,7 +126,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     index += 1;
     render_context_row(frame, chunks[index], app);
 
-    if app.overlay.is_some() || app.pending_approval.is_some() || app.pending_question.is_some() {
+    if app.overlay.is_some() || app.pending_question.is_some() {
         dim_backdrop(frame);
     }
     if app.slash_menu_visible() {
@@ -122,9 +134,6 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     if app.overlay.is_some() {
         render_overlay(frame, area, app);
-    }
-    if let Some(request) = app.pending_approval.clone() {
-        render_approval(frame, area, &request, app);
     }
     if let Some(request) = app.pending_question.clone() {
         render_question(frame, area, &request, app);
@@ -140,7 +149,7 @@ fn dim_backdrop(frame: &mut Frame<'_>) {
     );
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, _app: &App) {
+fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let logo_width = 8.min(area.width);
     let logo_lines: Vec<Line<'_>> = LOGO
         .iter()
@@ -181,7 +190,13 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, _app: &App) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("Signed in", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
-                Span::styled("  Local Session", Style::default().fg(DIM)),
+                Span::styled(
+                    format!(
+                        "  {}",
+                        app.session_title.as_deref().unwrap_or("Local Session")
+                    ),
+                    Style::default().fg(DIM),
+                ),
             ])),
             Rect { x: title_x, y: area.y + 2, width: title_width, height: 1, ..area },
         );
@@ -217,7 +232,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, _app: &App) {
     }
 }
 
-fn render_header_compact(frame: &mut Frame<'_>, area: Rect, _app: &App) {
+fn render_header_compact(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("▌", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
@@ -225,7 +240,13 @@ fn render_header_compact(frame: &mut Frame<'_>, area: Rect, _app: &App) {
                 format!(" {PRODUCT_NAME} CLI v{}", env!("CARGO_PKG_VERSION")),
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ·  Signed in  Local Session", Style::default().fg(DIM)),
+            Span::styled(
+                format!(
+                    "  ·  {}",
+                    app.session_title.as_deref().unwrap_or("Local Session")
+                ),
+                Style::default().fg(DIM),
+            ),
         ])),
         area,
     );
@@ -257,7 +278,15 @@ fn render_status_row(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let left = app.permission_hint();
     let left_width = left.width().min(area.width as usize) as u16;
     frame.render_widget(
-        Paragraph::new(Span::styled(left, Style::default().fg(TEXT))),
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                app.permission_mode_text(),
+                Style::default()
+                    .fg(app.permission_color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(app.permission_hint_tail(), Style::default().fg(DIM)),
+        ])),
         Rect { width: left_width, ..area },
     );
     let right = app.status_text();
@@ -341,7 +370,13 @@ fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 app.model.clone(),
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" Model · ctx ", Style::default().fg(DIM)),
+            Span::styled(
+                format!(" • {}", app.effort_label()),
+                Style::default()
+                    .fg(app.effort_color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ctx ", Style::default().fg(DIM)),
             Span::styled(bar, Style::default().fg(DIM)),
             Span::styled(format!(" {percent}%"), Style::default().fg(DIM)),
             Span::styled(" · ", Style::default().fg(DIM)),
@@ -464,7 +499,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Models(ModelModal::Loading { .. })) => 8,
             Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => 5,
             Some(Overlay::Models(ModelModal::Models { manual: true, error, .. })) => if error.is_some() { 9 } else { 8 },
-            Some(Overlay::Sessions(modal)) => modal.ids.len().min(12).max(1) as u16 + 4,
+            Some(Overlay::Sessions(modal)) => modal.entries.len().min(12).max(1) as u16 + 4,
             Some(Overlay::Thinking(_)) => 9,
             Some(Overlay::Shortcuts) => SHORTCUTS.len() as u16 + 4,
             Some(Overlay::Inspector(_)) => app.render_inspector(60).len().min(18).max(1) as u16 + 4,
@@ -610,7 +645,7 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay
     let start = (*selected).saturating_sub(list_height.saturating_sub(1) / 2);
     let lines: Vec<Line<'_>> = if models.is_empty() {
         vec![Line::from(Span::styled(
-            "No models returned. Press m to enter one manually.",
+            "No models detected. Press Enter to list every model, or m to enter one manually.",
             Style::default().fg(DIM),
         ))]
     } else {
@@ -640,10 +675,16 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay
     };
     frame.render_widget(Paragraph::new(lines), chunks[4]);
     push_list_targets(app, chunks[4], start, models.len(), ClickAction::Model);
-    let footer = if let Some(error) = error {
-        format!("↑/↓ select · Enter connect · p providers · Tab manual  ·  {error}")
+    let footer = if models.is_empty() {
+        if let Some(error) = error {
+            format!("Enter retry · m manual · p providers  ·  {error}")
+        } else {
+            "Enter retry · m manual · p providers · Esc close".to_string()
+        }
+    } else if let Some(error) = error {
+        format!("↑/↓ select · Enter connect · e effort · p providers  ·  {error}")
     } else {
-        "↑/↓ select · Enter connect · p providers · Tab manual · Esc close".to_string()
+        "↑/↓ select · Enter connect · e effort · p providers · Tab manual · Esc close".to_string()
     };
     render_footer_line(frame, chunks[5], &footer);
 }
@@ -657,6 +698,15 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled("Provider       ", Style::default().fg(DIM)),
             Span::styled(app.provider.as_str(), Style::default().fg(TEXT)),
+        ]),
+        Line::from(vec![
+            Span::styled("Effort         ", Style::default().fg(DIM)),
+            Span::styled(
+                app.effort_label(),
+                Style::default()
+                    .fg(app.effort_color())
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(vec![
             Span::styled("Workspace      ", Style::default().fg(DIM)),
@@ -694,31 +744,44 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
     render_title(frame, chunks[0], "Sessions");
     let list_height = chunks[1].height as usize;
     let start = modal.selected.saturating_sub(list_height.saturating_sub(1) / 2);
-    let lines: Vec<Line<'_>> = if modal.ids.is_empty() {
+    let lines: Vec<Line<'_>> = if modal.entries.is_empty() {
         vec![Line::from(Span::styled("No saved sessions.", Style::default().fg(DIM)))]
     } else {
         modal
-            .ids
+            .entries
             .iter()
             .enumerate()
             .skip(start)
             .take(list_height.max(1))
-            .map(|(index, id)| {
+            .map(|(index, entry)| {
                 Line::from(vec![
                     Span::styled(
                         if index == modal.selected { "› " } else { "  " },
                         Style::default().fg(ACCENT),
                     ),
                     Span::styled(
-                        id.as_str(),
-                        Style::default().fg(if index == modal.selected { ACCENT } else { TEXT }),
+                        entry
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| "untitled session".to_string()),
+                        Style::default()
+                            .fg(if index == modal.selected { ACCENT } else { TEXT })
+                            .add_modifier(if index == modal.selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("  {}", entry.id),
+                        Style::default().fg(DIM),
                     ),
                 ])
             })
             .collect()
     };
     frame.render_widget(Paragraph::new(lines), chunks[1]);
-    push_list_targets(app, chunks[1], start, modal.ids.len(), ClickAction::Session);
+    push_list_targets(app, chunks[1], start, modal.entries.len(), ClickAction::Session);
     render_footer_line(frame, chunks[2], "↑/↓ select · Enter resume · Esc close");
 }
 
@@ -838,60 +901,139 @@ fn push_list_targets(app: &mut App, area: Rect, start: usize, count: usize, acti
     }
 }
 
-fn render_approval(frame: &mut Frame<'_>, area: Rect, request: &crate::app::ApprovalRequest, app: &mut App) {
+const APPROVAL_CHOICES: [&str; 4] = [
+    "Approve",
+    "Approve for this session",
+    "Deny",
+    "Deny for a reason",
+];
+const APPROVAL_CHOICES_COMPACT: [&str; 4] = [
+    "Approve",
+    "Session",
+    "Deny",
+    "Reason",
+];
+
+fn approval_panel_height(request: &crate::app::ApprovalRequest, app: &App) -> u16 {
+    if app.approval_reason.is_some() {
+        return 4;
+    }
     let preview = approval_preview(request);
-    let modal = centered_rect(area, 76, preview.len().min(12).max(1) as u16 + 4);
-    app.modal_area = modal;
-    frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(YELLOW))
-        .padding(Padding::new(2, 2, 1, 1));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
-    render_title(frame, chunks[0], &format!("Approval required: {}", request.tool));
-    let lines: Vec<Line<'_>> = preview
-        .iter()
-        .take(chunks[1].height as usize)
-        .map(|line| {
-            let style = if line.starts_with('+') {
-                Style::default().fg(ACCENT)
-            } else if line.starts_with('-') {
-                Style::default().fg(RED)
-            } else if line.starts_with('$') {
-                Style::default().fg(BLUE)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            Line::from(Span::styled(line.clone(), style))
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[1]);
-    let buttons = [
-        ("Allow (Y)", ACCENT, ClickAction::Approval { allowed: true, auto: false }),
-        ("Deny (N)", RED, ClickAction::Approval { allowed: false, auto: false }),
-        ("Auto (A)", YELLOW, ClickAction::Approval { allowed: true, auto: true }),
-    ];
-    let button_width = (chunks[2].width / 3).max(1);
-    let mut x = chunks[2].x;
-    for (label, color, action) in buttons {
-        let width = button_width.min(chunks[2].right().saturating_sub(x));
-        if width == 0 {
+    preview.len().clamp(1, 4) as u16 + 3
+}
+
+/// Inline approval panel shown directly above the composer. It deliberately
+/// is not a modal: the transcript stays readable and the prompt bar keeps its
+/// place while the user picks a choice with the arrow keys.
+fn render_approval_inline(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    request: &crate::app::ApprovalRequest,
+    app: &mut App,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let title = format!(
+        " Approval required · {} ",
+        request.tool
+    );
+    frame.render_widget(
+        Paragraph::new(truncate_with_ellipsis(&title, area.width as usize)).style(
+            Style::default()
+                .fg(YELLOW)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect { height: 1, ..area },
+    );
+
+    if app.approval_reason.is_some() {
+        let label = Line::from(Span::styled(
+            "Deny reason:",
+            Style::default().fg(YELLOW),
+        ));
+        frame.render_widget(
+            Paragraph::new(label),
+            Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(1), height: 1 },
+        );
+        let reason = app
+            .approval_reason
+            .as_ref()
+            .map(|editor| editor.text())
+            .unwrap_or_default();
+        let text = truncate_with_ellipsis(
+            &format!("{}▏", reason.replace('\n', " ")),
+            area.width.saturating_sub(2) as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(TEXT)),
+            Rect { x: area.x + 2, y: area.y + 2, width: area.width.saturating_sub(2), height: 1 },
+        );
+        let hint = "Enter sends the denial · Esc returns to the choices";
+        frame.render_widget(
+            Paragraph::new(truncate_with_ellipsis(hint, area.width as usize))
+                .style(Style::default().fg(DIM)),
+            Rect { y: area.y + area.height.saturating_sub(1), height: 1, ..area },
+        );
+        return;
+    }
+
+    let preview = approval_preview(request);
+    let preview_height = area.height.saturating_sub(3) as usize;
+    for (index, line) in preview.iter().take(preview_height).enumerate() {
+        let style = if line.starts_with('+') {
+            Style::default().fg(ACCENT)
+        } else if line.starts_with('-') {
+            Style::default().fg(RED)
+        } else if line.starts_with('$') {
+            Style::default().fg(BLUE)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        frame.render_widget(
+            Paragraph::new(truncate_with_ellipsis(line, area.width.saturating_sub(2) as usize))
+                .style(style),
+            Rect { x: area.x + 2, y: area.y + 1 + index as u16, width: area.width.saturating_sub(2), height: 1 },
+        );
+    }
+
+    let options_y = area.y + area.height.saturating_sub(2);
+    let labels = if area.width < 62 {
+        APPROVAL_CHOICES_COMPACT
+    } else {
+        APPROVAL_CHOICES
+    };
+    let mut x = area.x;
+    for (index, label) in labels.iter().enumerate() {
+        let text = format!(" {label} ");
+        let width = text.width() as u16;
+        if x + width > area.right() {
             break;
         }
-        frame.render_widget(
-            Paragraph::new(label)
-                .style(Style::default().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD))
-                .alignment(Alignment::Center),
-            Rect { x, y: chunks[2].y, width, height: 1 },
-        );
-        app.click_targets.push(ClickTarget { rect: Rect { x, y: chunks[2].y, width, height: 1 }, action });
+        let selected = index == app.approval_selected;
+        let style = if selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(YELLOW)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let rect = Rect { x, y: options_y, width, height: 1 };
+        frame.render_widget(Paragraph::new(text).style(style), rect);
+        app.click_targets.push(ClickTarget {
+            rect,
+            action: ClickAction::Approval { choice: index },
+        });
         x += width + 1;
     }
+
+    let hint = "↑/↓ select · Enter confirm · Y allow · A session · N deny · D reason";
+    frame.render_widget(
+        Paragraph::new(truncate_with_ellipsis(hint, area.width as usize))
+            .style(Style::default().fg(DIM)),
+        Rect { y: area.y + area.height.saturating_sub(1), height: 1, ..area },
+    );
 }
 
 /// Modal for a pending `ask_user` question: the question, numbered options,
@@ -1125,7 +1267,8 @@ mod tests {
         assert!(text.contains("? for shortcuts"), "hint row missing");
         assert!(text.contains("Ask Shift+Tab to Accept Edits"), "permission row missing");
         assert!(text.contains("Type your message or @path/to/file"), "placeholder missing");
-        assert!(text.contains("mock Model · ctx"), "context row missing");
+        assert!(text.contains("mock • "), "context row missing");
+        assert!(text.contains("ctx"), "context bar missing");
         assert!(text.contains("/tmp/demo"), "working directory missing");
     }
 

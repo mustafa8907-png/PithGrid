@@ -4,7 +4,10 @@ use std::{
     sync::Arc,
 };
 
-use pithgrid_core::{Agent, AgentConfig, AgentEvent, LlmProvider, PermissionMode, Pricing, SessionManager, UserCommand};
+use pithgrid_core::{
+    Agent, AgentConfig, AgentEvent, LlmProvider, PermissionMode, Pricing, SessionManager,
+    UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -38,7 +41,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = AgentConfig::new(&workspace);
     config.mode = options.mode;
-    config.max_steps = env_usize("PITHGRID_MAX_STEPS", 12)?.max(1);
+    config.max_steps = env_usize("PITHGRID_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
+    config.llm_retries = env_usize("PITHGRID_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
     config.prune_after_turns = env_usize(
         "PITHGRID_PRUNE_AFTER_TURNS",
         config.prune_after_turns,
@@ -187,15 +191,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
                 if let Some(id) = pending_approval.take() {
                     let answer = line.to_ascii_lowercase();
+                    let reason = answer
+                        .strip_prefix("n ")
+                        .or_else(|| answer.strip_prefix("no "))
+                        .map(str::trim)
+                        .filter(|reason| !reason.is_empty())
+                        .map(str::to_string);
                     let allowed = match answer.as_str() {
                         "y" | "yes" | "e" | "evet" => Some(true),
                         "n" | "no" | "h" | "hayir" | "hayır" => Some(false),
+                        _ if reason.is_some() => Some(false),
                         _ => None,
                     };
                     match allowed {
                         Some(allowed) => {
                             if command_tx
-                                .send(UserCommand::Approve { id, allowed })
+                                .send(UserCommand::Approve {
+                                    id,
+                                    allowed,
+                                    reason,
+                                })
                                 .await
                                 .is_err()
                             {
@@ -203,7 +218,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         None => {
-                            println!("answer y (allow) or n (deny)");
+                            println!("answer y (allow), n (deny) or n <reason>");
                             pending_approval = Some(id);
                             print!("allow? [y/N] ");
                             io::stdout().flush()?;
@@ -311,6 +326,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 terminal_text(&summary, 2_000)
                             );
                         }
+                    }
+                    AgentEvent::SessionTitled { title } => {
+                        end_stream(&mut streamed);
+                        println!("[session] {title}");
+                    }
+                    AgentEvent::Notice(message) => {
+                        end_stream(&mut streamed);
+                        println!("[notice] {message}");
                     }
                     AgentEvent::Error(message) => {
                         end_stream(&mut streamed);

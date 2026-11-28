@@ -46,6 +46,10 @@ pub enum AgentEvent {
         summary: String,
         removed: usize,
     },
+    /// A model-written short title for the current session.
+    SessionTitled { title: String },
+    /// A non-fatal status message (for example a retry notice).
+    Notice(String),
     /// A non-fatal agent/provider error.
     Error(String),
     /// The current user turn is complete; more commands may follow.
@@ -68,7 +72,12 @@ pub enum UserCommand {
     Prompt(String),
     /// Replace the conversation with a model-generated technical summary.
     Compact,
-    Approve { id: String, allowed: bool },
+    Approve {
+        id: String,
+        allowed: bool,
+        /// Optional explanation sent back to the model when denying.
+        reason: Option<String>,
+    },
     /// Reply to a pending `AgentEvent::QuestionRequired`.
     Answer { id: String, text: String },
     /// Stop the active model/tool turn without exiting the session.

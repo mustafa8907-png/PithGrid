@@ -19,6 +19,8 @@ static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionRecord {
     Message { message: ChatMessage },
+    /// A model-written short title for the session.
+    Title { title: String },
     /// A manual `/compact` boundary. Loading a session applies the summary and
     /// discards every message recorded before it.
     Compact {
@@ -70,6 +72,23 @@ impl Session {
         })
     }
 
+    pub fn append_title(&self, title: impl Into<String>) -> io::Result<()> {
+        self.append(&SessionRecord::Title {
+            title: title.into(),
+        })
+    }
+
+    /// The newest title recorded for this session, if any.
+    pub fn title(&self) -> io::Result<Option<String>> {
+        let mut title = None;
+        for record in self.records()? {
+            if let SessionRecord::Title { title: value } = record {
+                title = Some(value);
+            }
+        }
+        Ok(title)
+    }
+
     pub fn records(&self) -> io::Result<Vec<SessionRecord>> {
         let file = File::open(&self.path)?;
         let reader = BufReader::new(file);
@@ -96,6 +115,7 @@ impl Session {
         for record in self.records()? {
             match record {
                 SessionRecord::Message { message } => messages.push(message),
+                SessionRecord::Title { .. } => {}
                 SessionRecord::Compact { summary, .. } => {
                     messages.clear();
                     messages.push(ChatMessage::user(format!(
@@ -106,6 +126,14 @@ impl Session {
         }
         Ok(messages)
     }
+}
+
+/// A lightweight session row for pickers: stable id plus the model-written
+/// title when one has been generated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: Option<String>,
 }
 
 /// Owns the `.pithgrid/sessions` directory and session naming.
@@ -181,6 +209,18 @@ impl SessionManager {
         };
         let messages = session.messages()?;
         Ok(Some((session, messages)))
+    }
+
+    /// Lists sessions with their model-written titles for a picker.
+    pub fn summaries(&self) -> io::Result<Vec<SessionSummary>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .map(|session| SessionSummary {
+                title: session.title().ok().flatten(),
+                id: session.id,
+            })
+            .collect())
     }
 }
 
@@ -283,6 +323,29 @@ mod tests {
             .unwrap()
             .contains("goal + decisions"));
         assert_eq!(messages[1].content.as_deref(), Some("new work"));
+    }
+
+    #[test]
+    fn title_is_persisted_and_excluded_from_messages() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create().unwrap();
+        session
+            .append_message(&ChatMessage::user("fix parser"))
+            .unwrap();
+        session.append_title("Fix markdown parser").unwrap();
+
+        assert_eq!(
+            session.title().unwrap().as_deref(),
+            Some("Fix markdown parser")
+        );
+        assert_eq!(session.messages().unwrap().len(), 1);
+        let summaries = manager.summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].title.as_deref(),
+            Some("Fix markdown parser")
+        );
     }
 
     #[test]

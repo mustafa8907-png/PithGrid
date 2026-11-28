@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use pithgrid_core::{AgentEvent, ChatMessage, CostUpdate, PermissionMode, Role, ThinkingEffort, ToolCall};
+use pithgrid_core::{
+    AgentEvent, ChatMessage, CostUpdate, PermissionMode, Role, SessionSummary, ThinkingEffort,
+    ToolCall,
+};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -47,6 +50,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/models", "Select a provider and model"),
     ("/update", "Check for and install the latest PithGrid release"),
     ("/thinking", "Select thinking effort"),
+    ("/effort", "Select thinking effort"),
     ("/quit", "Exit PithGrid"),
     ("/q", "Exit PithGrid"),
 ];
@@ -60,7 +64,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("PgUp PgDn", "Scroll the transcript, or use the mouse wheel"),
     ("Click Ctrl+t", "Expand a tool or thinking block"),
     ("Esc Esc", "Stop the model while it is working"),
-    ("Y E N H A", "Allow, deny or auto-approve a tool call"),
+    ("↑ ↓ Enter", "Pick an approval: allow, allow session, deny, deny with reason"),
     ("Esc Ctrl+C", "Leave PithGrid; Esc backs out one screen at a time"),
 ];
 
@@ -127,7 +131,7 @@ pub enum ClickAction {
     Model(usize),
     Session(usize),
     Thinking(usize),
-    Approval { allowed: bool, auto: bool },
+    Approval { choice: usize },
     CloseOverlay,
     /// The `? for shortcuts` hint in the transcript footer.
     OpenShortcuts,
@@ -195,7 +199,7 @@ pub enum ModelModal {
 
 #[derive(Debug, Clone)]
 pub struct SessionsModal {
-    pub ids: Vec<String>,
+    pub entries: Vec<SessionSummary>,
     pub selected: usize,
 }
 
@@ -205,7 +209,11 @@ pub enum Action {
     Submit(String),
     Quit,
     Cancel,
-    Approve { id: String, allowed: bool },
+    Approve {
+        id: String,
+        allowed: bool,
+        reason: Option<String>,
+    },
     Answer { id: String, text: String },
     Scroll(i32),
     FetchModels(Connection),
@@ -235,6 +243,7 @@ pub struct App {
     pub workspace: String,
     pub repo_map_tokens: usize,
     pub session_id: Option<String>,
+    pub session_title: Option<String>,
     pub thinking_effort: Option<ThinkingEffort>,
     pub cost: Option<CostUpdate>,
     /// Tokens the current model can address; drives the `ctx` gauge.
@@ -242,6 +251,10 @@ pub struct App {
     entries: Vec<ChatEntry>,
     pub pending_approval: Option<ApprovalRequest>,
     pub pending_question: Option<QuestionRequest>,
+    /// Selected row in the inline approval panel.
+    pub approval_selected: usize,
+    /// When set, the user is typing a reason for denying the pending call.
+    pub approval_reason: Option<InputEditor>,
     pub overlay: Option<Overlay>,
     pub permission_mode: PermissionMode,
     pub auto_approve_session: bool,
@@ -281,12 +294,15 @@ impl App {
             workspace: String::new(),
             repo_map_tokens,
             session_id,
+            session_title: None,
             thinking_effort: None,
             cost: None,
             context_window: DEFAULT_CONTEXT_WINDOW,
             entries: Vec::new(),
             pending_approval: None,
             pending_question: None,
+            approval_selected: 0,
+            approval_reason: None,
             overlay: None,
             permission_mode: PermissionMode::Ask,
             auto_approve_session: false,
@@ -427,6 +443,8 @@ impl App {
         self.busy = false;
         self.pending_approval = None;
         self.pending_question = None;
+        self.approval_selected = 0;
+        self.approval_reason = None;
         self.stop_armed = false;
         self.stop_deadline = None;
     }
@@ -434,8 +452,11 @@ impl App {
     pub fn reset_chat(&mut self) {
         self.entries.clear();
         self.cost = None;
+        self.session_title = None;
         self.pending_approval = None;
         self.pending_question = None;
+        self.approval_selected = 0;
+        self.approval_reason = None;
         self.busy = false;
         self.follow_tail = true;
         self.chat_scroll = 0;
@@ -453,6 +474,10 @@ impl App {
 
     pub fn set_thinking_effort(&mut self, effort: Option<ThinkingEffort>) {
         self.thinking_effort = effort;
+    }
+
+    pub fn set_session_title(&mut self, title: Option<String>) {
+        self.session_title = title;
     }
 
     pub fn push_user(&mut self, text: String) {
@@ -548,6 +573,8 @@ impl App {
             } => {
                 self.seal_streams();
                 self.busy = true;
+                self.approval_selected = 0;
+                self.approval_reason = None;
                 self.pending_approval = Some(ApprovalRequest { id, tool, arguments });
             }
             AgentEvent::QuestionRequired {
@@ -590,6 +617,17 @@ impl App {
                 self.seal_streams();
                 self.entries.push(ChatEntry::Pruned { removed, summary });
             }
+            AgentEvent::SessionTitled { title } => {
+                self.session_title = Some(title.clone());
+                self.entries
+                    .push(ChatEntry::Notice(format!("session titled: {title}")));
+                self.follow_tail = true;
+            }
+            AgentEvent::Notice(message) => {
+                self.seal_streams();
+                self.entries.push(ChatEntry::Notice(message));
+                self.follow_tail = true;
+            }
             AgentEvent::Error(message) => {
                 self.seal_streams();
                 self.set_footer(message.clone(), FooterTone::Error, Some(Duration::from_secs(15)));
@@ -615,15 +653,8 @@ impl App {
             return action;
         }
 
-        if let Some(request) = self.pending_approval.take() {
-            if let Some(allowed) = self.approval_choice(code) {
-                return Action::Approve {
-                    id: request.id,
-                    allowed,
-                };
-            }
-            self.pending_approval = Some(request);
-            return Action::None;
+        if self.pending_approval.is_some() {
+            return self.handle_approval_key(code, modifiers);
         }
 
         // While a question is pending: a number picks an option, typed text
@@ -802,21 +833,100 @@ impl App {
             && matches!(code, KeyCode::Char(character) if character.eq_ignore_ascii_case(&'c'))
     }
 
-    /// Keys accepted while a tool call is waiting: allow, deny, or allow
-    /// everything for the rest of the session. Esc denies.
-    fn approval_choice(&mut self, code: KeyCode) -> Option<bool> {
-        if let KeyCode::Char(character) = code {
-            match character.to_ascii_lowercase() {
-                'y' | 'e' => return Some(true),
-                'n' | 'h' => return Some(false),
-                'a' => {
-                    self.auto_approve_session = true;
-                    return Some(true);
+    /// Keys for the inline approval panel. Arrows move between the four
+    /// choices; Enter confirms. Choosing "Deny for a reason" switches the
+    /// panel into a small text editor.
+    fn handle_approval_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Action {
+        if let Some(reason) = self.approval_reason.as_mut() {
+            match code {
+                KeyCode::Enter if !modifiers.contains(KeyModifiers::SHIFT) => {
+                    let text = reason.take();
+                    return self.finish_denial(Some(text));
                 }
+                KeyCode::Esc => {
+                    self.approval_reason = None;
+                    self.approval_selected = 3;
+                }
+                KeyCode::Char(character) => reason.insert(character),
+                KeyCode::Backspace => reason.backspace(),
+                KeyCode::Delete => reason.delete(),
+                KeyCode::Left => reason.move_left(),
+                KeyCode::Right => reason.move_right(),
+                KeyCode::Up => reason.move_up(),
+                KeyCode::Down => reason.move_down(),
+                KeyCode::Home => reason.home(),
+                KeyCode::End => reason.end(),
                 _ => {}
             }
+            return Action::None;
         }
-        (code == KeyCode::Esc).then_some(false)
+
+        match code {
+            KeyCode::Up | KeyCode::Left => {
+                self.approval_selected = self.approval_selected.saturating_sub(1);
+                Action::None
+            }
+            KeyCode::Down | KeyCode::Right => {
+                self.approval_selected = (self.approval_selected + 1).min(3);
+                Action::None
+            }
+            KeyCode::Enter => self.confirm_approval(self.approval_selected),
+            KeyCode::Char(character) => match character.to_ascii_lowercase() {
+                'y' | 'e' => self.confirm_approval(0),
+                'a' => self.confirm_approval(1),
+                'n' | 'h' => self.confirm_approval(2),
+                'd' | 'r' => self.confirm_approval(3),
+                _ => Action::None,
+            },
+            KeyCode::Esc => self.confirm_approval(2),
+            _ => Action::None,
+        }
+    }
+
+    fn confirm_approval(&mut self, choice: usize) -> Action {
+        let Some(request) = self.pending_approval.clone() else {
+            return Action::None;
+        };
+        match choice {
+            0 => {
+                self.pending_approval = None;
+                self.approval_selected = 0;
+                Action::Approve {
+                    id: request.id,
+                    allowed: true,
+                    reason: None,
+                }
+            }
+            1 => {
+                self.auto_approve_session = true;
+                self.pending_approval = None;
+                self.approval_selected = 0;
+                Action::Approve {
+                    id: request.id,
+                    allowed: true,
+                    reason: None,
+                }
+            }
+            2 => self.finish_denial(None),
+            _ => {
+                self.approval_reason = Some(InputEditor::default());
+                self.approval_selected = 3;
+                Action::None
+            }
+        }
+    }
+
+    fn finish_denial(&mut self, reason: Option<String>) -> Action {
+        let Some(request) = self.pending_approval.take() else {
+            return Action::None;
+        };
+        self.approval_selected = 0;
+        self.approval_reason = None;
+        Action::Approve {
+            id: request.id,
+            allowed: false,
+            reason: reason.filter(|reason| !reason.trim().is_empty()),
+        }
     }
 
     fn cycle_permission_mode(&mut self) {
@@ -919,8 +1029,11 @@ impl App {
         self.overlay = Some(Overlay::Thinking(ThinkingModal { selected }));
     }
 
-    pub fn open_sessions(&mut self, ids: Vec<String>) {
-        self.overlay = Some(Overlay::Sessions(SessionsModal { ids, selected: 0 }));
+    pub fn open_sessions(&mut self, entries: Vec<SessionSummary>) {
+        self.overlay = Some(Overlay::Sessions(SessionsModal {
+            entries,
+            selected: 0,
+        }));
     }
 
     pub fn finish_model_fetch(&mut self, result: Result<Vec<String>, String>) {
@@ -1058,18 +1171,7 @@ impl App {
                 }
                 self.activate_overlay(KeyCode::Enter)
             }
-            ClickAction::Approval { allowed, auto } => {
-                if auto {
-                    self.auto_approve_session = true;
-                }
-                if let Some(request) = self.pending_approval.take() {
-                    return Action::Approve {
-                        id: request.id,
-                        allowed,
-                    };
-                }
-                Action::None
-            }
+            ClickAction::Approval { choice } => self.confirm_approval(choice),
         }
     }
 
@@ -1157,7 +1259,7 @@ impl App {
             Overlay::Models(ModelModal::Models { models, selected, manual: false, .. }) => {
                 step(selected, models.len());
             }
-            Overlay::Sessions(modal) => step(&mut modal.selected, modal.ids.len()),
+            Overlay::Sessions(modal) => step(&mut modal.selected, modal.entries.len()),
             Overlay::Thinking(modal) => step(&mut modal.selected, 4),
             _ => {}
         }
@@ -1184,6 +1286,45 @@ impl App {
             self.permission_mode.label(),
             self.permission_mode.next().label()
         )
+    }
+
+    /// The mode label alone, for the colored status row.
+    pub fn permission_mode_text(&self) -> &'static str {
+        if self.auto_approve_session {
+            "Auto-approve all"
+        } else {
+            self.permission_mode.label()
+        }
+    }
+
+    /// The dim hint after the colored mode label.
+    pub fn permission_hint_tail(&self) -> String {
+        if self.auto_approve_session {
+            " Shift+Tab to Ask".into()
+        } else {
+            format!(" Shift+Tab to {}", self.permission_mode.next().label())
+        }
+    }
+
+    /// Accent color for the current permission mode.
+    pub fn permission_color(&self) -> Color {
+        if self.auto_approve_session {
+            return Color::Rgb(63, 185, 80);
+        }
+        match self.permission_mode {
+            PermissionMode::Ask => Color::Rgb(88, 166, 255),
+            PermissionMode::AcceptEdits => Color::Rgb(63, 185, 80),
+            PermissionMode::Auto => Color::Rgb(210, 153, 34),
+            PermissionMode::Yolo => Color::Rgb(255, 107, 107),
+        }
+    }
+
+    pub fn effort_label(&self) -> &'static str {
+        effort_label(self.thinking_effort)
+    }
+
+    pub fn effort_color(&self) -> Color {
+        effort_color(self.thinking_effort)
     }
 
     /// Right side of the composer status row.
@@ -1256,13 +1397,28 @@ impl App {
                     );
                 }
                 ChatEntry::Assistant { text, streaming } => {
-                    push_prefixed(
-                        &mut lines,
-                        text,
-                        width,
-                        if *streaming { "◆ " } else { "  " },
-                        Style::default().fg(TEXT),
-                    );
+                    let marker = if *streaming { "◆ " } else { "  " };
+                    let rendered = crate::markdown::render(text, width.saturating_sub(2).max(1));
+                    if rendered.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            marker.to_string(),
+                            Style::default().fg(BORDER),
+                        )));
+                    } else {
+                        for (line_index, line) in rendered.into_iter().enumerate() {
+                            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                            spans.push(Span::styled(
+                                if line_index == 0 {
+                                    marker.to_string()
+                                } else {
+                                    "  ".to_string()
+                                },
+                                Style::default().fg(BORDER),
+                            ));
+                            spans.extend(line.spans);
+                            lines.push(Line::from(spans));
+                        }
+                    }
                 }
                 ChatEntry::Thinking {
                     id,
@@ -1272,17 +1428,31 @@ impl App {
                 } => {
                     let start = lines.len();
                     let selected = self.focused_block.as_deref() == Some(id.as_str());
-                    let title = if *expanded {
-                        "› thinking [-]".to_string()
-                    } else if *streaming {
-                        format!("› thinking {} [+]", self.spinner())
-                    } else {
-                        "› thinking [+]".to_string()
-                    };
-                    lines.push(Line::from(Span::styled(
-                        title,
-                        line_style(selected, THINKING),
-                    )));
+                    let mut spans = Vec::new();
+                    spans.push(Span::styled("› ", Style::default().fg(BORDER)));
+                    let title = "Thinking";
+                    let count = title.chars().count().max(1) as f32;
+                    for (index, character) in title.chars().enumerate() {
+                        let position = index as f32 / count + self.animation_frame as f32 * 0.035;
+                        let mut style = Style::default()
+                            .fg(gradient_color(position))
+                            .add_modifier(Modifier::BOLD);
+                        if selected {
+                            style = style.add_modifier(Modifier::UNDERLINED);
+                        }
+                        spans.push(Span::styled(character.to_string(), style));
+                    }
+                    spans.push(Span::styled(
+                        if *expanded { " [-]" } else { " [+]" },
+                        Style::default().fg(BORDER),
+                    ));
+                    if *streaming {
+                        spans.push(Span::styled(
+                            format!(" {}", self.spinner()),
+                            Style::default().fg(BORDER),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
                     if *expanded {
                         for line in hard_wrap(text, width.saturating_sub(2).max(1)) {
                             push_prefixed(
@@ -1293,15 +1463,6 @@ impl App {
                                 Style::default().fg(THINKING),
                             );
                         }
-                    } else {
-                        let preview = text.lines().next().unwrap_or("");
-                        push_prefixed(
-                            &mut lines,
-                            &format!("{preview} …"),
-                            width,
-                            "  ",
-                            Style::default().fg(BORDER),
-                        );
                     }
                     blocks.push(BlockRange {
                         id: id.clone(),
@@ -1407,10 +1568,10 @@ impl App {
                 match code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
                     KeyCode::Down => {
-                        modal.selected = (modal.selected + 1).min(modal.ids.len().saturating_sub(1));
+                        modal.selected = (modal.selected + 1).min(modal.entries.len().saturating_sub(1));
                     }
                     KeyCode::Enter => {
-                        if let Some(id) = modal.ids.get(modal.selected).cloned() {
+                        if let Some(id) = modal.entries.get(modal.selected).map(|entry| entry.id.clone()) {
                             return (None, Action::ResumeSession(id));
                         }
                     }
@@ -1686,16 +1847,13 @@ impl App {
                         KeyCode::Enter => {
                             let model = manual_input.text().trim().to_string();
                             if model.is_empty() {
+                                // Enter on an empty custom field asks the
+                                // provider for every available model again.
                                 return (
-                                    Some(Overlay::Models(ModelModal::Models {
-                                        connection,
-                                        models,
-                                        selected,
-                                        manual: true,
-                                        manual_input,
-                                        error: Some("Model name is required".into()),
+                                    Some(Overlay::Models(ModelModal::Loading {
+                                        connection: connection.clone(),
                                     })),
-                                    Action::None,
+                                    Action::FetchModels(connection),
                                 );
                             }
                             let mut connection = connection;
@@ -1752,12 +1910,35 @@ impl App {
                             Action::None,
                         );
                     }
+                    KeyCode::Char('e' | 'E') => {
+                        let mut connection = connection;
+                        connection.thinking_effort = next_effort(connection.thinking_effort);
+                        return (
+                            Some(Overlay::Models(ModelModal::Models {
+                                connection,
+                                models,
+                                selected,
+                                manual: false,
+                                manual_input,
+                                error,
+                            })),
+                            Action::None,
+                        );
+                    }
                     KeyCode::Enter => {
                         if let Some(model) = models.get(selected).cloned() {
                             let mut connection = connection;
                             connection.model = model;
                             return (None, Action::ConnectProvider(connection));
                         }
+                        // Empty list: Enter re-runs detection and lists every
+                        // model the provider exposes.
+                        return (
+                            Some(Overlay::Models(ModelModal::Loading {
+                                connection: connection.clone(),
+                            })),
+                            Action::FetchModels(connection),
+                        );
                     }
                     KeyCode::Esc => return (None, Action::None),
                     _ => {}
@@ -1920,6 +2101,52 @@ fn render_tool_detail(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: u
     let mut detail = tool.clone();
     detail.expanded = true;
     render_tool(lines, &detail, width, None);
+}
+
+pub fn effort_label(effort: Option<ThinkingEffort>) -> &'static str {
+    match effort {
+        None => "auto",
+        Some(ThinkingEffort::Low) => "low",
+        Some(ThinkingEffort::Medium) => "medium",
+        Some(ThinkingEffort::High) => "high",
+    }
+}
+
+pub fn effort_color(effort: Option<ThinkingEffort>) -> Color {
+    match effort {
+        None => Color::DarkGray,
+        Some(ThinkingEffort::Low) => Color::Rgb(88, 166, 255),
+        Some(ThinkingEffort::Medium) => Color::Rgb(210, 153, 34),
+        Some(ThinkingEffort::High) => Color::Rgb(188, 140, 255),
+    }
+}
+
+pub fn next_effort(effort: Option<ThinkingEffort>) -> Option<ThinkingEffort> {
+    match effort {
+        None => Some(ThinkingEffort::Low),
+        Some(ThinkingEffort::Low) => Some(ThinkingEffort::Medium),
+        Some(ThinkingEffort::Medium) => Some(ThinkingEffort::High),
+        Some(ThinkingEffort::High) => None,
+    }
+}
+
+/// Smooth purple → blue → green gradient used by the animated Thinking chip.
+fn gradient_color(position: f32) -> Color {
+    const STOPS: [(u8, u8, u8); 4] = [
+        (188, 140, 255),
+        (88, 166, 255),
+        (52, 211, 153),
+        (188, 140, 255),
+    ];
+    let scaled = position.rem_euclid(1.0) * (STOPS.len() - 1) as f32;
+    let index = scaled.floor() as usize % (STOPS.len() - 1);
+    let fraction = scaled - scaled.floor();
+    let (r1, g1, b1) = STOPS[index];
+    let (r2, g2, b2) = STOPS[index + 1];
+    let mix = |first: u8, second: u8| {
+        (first as f32 + (second as f32 - first as f32) * fraction).round() as u8
+    };
+    Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
 }
 
 fn line_style(selected: bool, color: Color) -> Style {
@@ -2498,8 +2725,8 @@ mod tests {
         app.handle_event(AgentEvent::Thinking("ning".into()));
         app.handle_event(AgentEvent::TokenStream("answer".into()));
         let rendered = render_text(&app, 80);
-        assert!(rendered.contains("› thinking"));
-        assert!(rendered.contains("planning"));
+        assert!(rendered.contains("› Thinking"));
+        assert!(!rendered.contains("planning"));
         assert!(rendered.contains("answer"));
         app.focused_block = Some("thinking-0".into());
         assert!(render_inspector_text(&app, 80).contains("planning"));
@@ -2580,10 +2807,64 @@ mod tests {
             Action::Approve {
                 id: "call-1".into(),
                 allowed: true,
+                reason: None,
             }
         );
         assert!(app.auto_approve_session);
         assert!(app.pending_approval.is_none());
+    }
+
+    #[test]
+    fn approval_panel_collects_a_deny_reason() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.pending_approval = Some(ApprovalRequest {
+            id: "call-1".into(),
+            tool: "exec".into(),
+            arguments: json!({"cmd": "ls"}),
+        });
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.approval_selected, 3);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::None
+        );
+        assert!(app.approval_reason.is_some());
+        for character in "too risky".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::Approve {
+                id: "call-1".into(),
+                allowed: false,
+                reason: Some("too risky".into()),
+            }
+        );
+        assert!(app.pending_approval.is_none());
+        assert!(app.approval_reason.is_none());
+    }
+
+    #[test]
+    fn approval_panel_enter_uses_the_selected_choice() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.pending_approval = Some(ApprovalRequest {
+            id: "call-1".into(),
+            tool: "exec".into(),
+            arguments: json!({"cmd": "ls"}),
+        });
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.approval_selected, 1);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::Approve {
+                id: "call-1".into(),
+                allowed: true,
+                reason: None,
+            }
+        );
+        assert!(app.auto_approve_session);
     }
 
     #[test]
@@ -2838,6 +3119,7 @@ mod tests {
             Action::Approve {
                 id: "call-1".into(),
                 allowed: false,
+                reason: None,
             }
         );
     }
@@ -2869,11 +3151,11 @@ mod tests {
         assert!(!app.auto_approves("exec"));
 
         app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
-        assert_eq!(app.permission_hint(), "Auto Shift+Tab to Yolo");
+        assert_eq!(app.permission_hint(), "Auto Shift+Tab to YOLO");
         assert!(!app.auto_approves("exec"));
 
         app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
-        assert_eq!(app.permission_hint(), "Yolo Shift+Tab to Ask");
+        assert_eq!(app.permission_hint(), "YOLO Shift+Tab to Ask");
         assert!(app.auto_approves("exec"));
         assert!(app.auto_approves("patch_file"));
 
@@ -2932,6 +3214,63 @@ mod tests {
         assert!(matches!(
             app.overlay,
             Some(Overlay::Models(ModelModal::Models { manual: false, .. }))
+        ));
+    }
+
+    #[test]
+    fn empty_model_list_enter_refetches_every_model() {
+        let mut app = App::new("mock", "mock", 0, None);
+        let connection = Connection {
+            kind: ProviderKind::ChatGpt,
+            name: ProviderKind::ChatGpt.label().into(),
+            api_key: "key".into(),
+            base_url: ProviderKind::ChatGpt.default_base_url().into(),
+            model: "gpt-4o-mini".into(),
+            thinking_effort: None,
+        };
+        app.start_model_fetch(connection);
+        app.finish_model_fetch(Ok(Vec::new()));
+        let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(action, Action::FetchModels(_)));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Loading { .. }))
+        ));
+    }
+
+    #[test]
+    fn model_modal_cycles_effort_without_connecting() {
+        let mut app = App::new("mock", "mock", 0, None);
+        let connection = Connection {
+            kind: ProviderKind::ChatGpt,
+            name: ProviderKind::ChatGpt.label().into(),
+            api_key: "key".into(),
+            base_url: ProviderKind::ChatGpt.default_base_url().into(),
+            model: "gpt-4o-mini".into(),
+            thinking_effort: None,
+        };
+        app.start_model_fetch(connection);
+        app.finish_model_fetch(Ok(vec!["gpt-4o".into()]));
+        assert_eq!(
+            app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE),
+            Action::None
+        );
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Models {
+                connection,
+                manual: false,
+                ..
+            })) if connection.thinking_effort == Some(ThinkingEffort::Low)
+        ));
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Models {
+                connection,
+                manual: false,
+                ..
+            })) if connection.thinking_effort == Some(ThinkingEffort::Medium)
         ));
     }
 

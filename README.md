@@ -44,7 +44,7 @@ Paths are canonicalized and confined to the workspace. `patch_file` and `exec` e
 
 ## Sessions and compaction
 
-Every session is appended line by line to `.pithgrid/sessions/<id>.jsonl` as JSON records. `pithgrid --resume` loads the newest transcript, filters the old system message, and rebuilds the system prompt plus repo map for the current workspace.
+Every session is appended line by line to `.pithgrid/sessions/<id>.jsonl` as JSON records. After the first turn the model writes a short session title, stored as a `title` record and shown in `/sessions` and the TUI header. `pithgrid --resume` loads the newest transcript, filters the old system message, and rebuilds the system prompt plus repo map for the current workspace.
 
 `/compact` (or `UserCommand::Compact`) asks the model for a concise technical summary of the whole transcript, replaces the conversation with that summary, and keeps the system message/repo map intact. A `compact` record is appended to the session, so replay applies the same reset. Token usage and cache costs for the summary request are reported through the normal `CostUpdate` event.
 
@@ -58,6 +58,10 @@ pithgrid
 ```
 
 Without a connected provider `pithgrid` starts idle; `/model` connects Claude, ChatGPT, Gemini or a local OpenAI-compatible endpoint from inside the TUI. A connected provider, model, base URL, thinking effort and API key are saved to `.pithgrid/provider.json` and restored on the next launch. On Linux/macOS that file is created with mode `0600`; `.pithgrid/` is git-ignored. A saved `.pithgrid/provider.json` takes precedence over the environment variables below.
+
+Assistant replies render markdown (fenced code, headings, lists, quotes and inline code/emphasis). In ask mode the approval prompt is not a modal: it appears directly above the composer and is driven by the arrow keys, with Approve, Approve for this session, Deny and Deny for a reason (the reason is returned to the model).
+
+The status row colors the active permission mode — Ask blue, Accept Edits green, Auto amber and YOLO light red — and shows `model • effort` beside the context bar. Change effort with `/effort`, `/thinking`, or the `e` key in the `/models` picker (the overview shows the current effort). A collapsed thinking block shows only a smooth animated gradient `Thinking` label; click it (or press `Ctrl+E` on the focused block) to expand the reasoning text. `/models` always opens the provider picker, even while a provider is connected, so another OpenAI-compatible endpoint can be added at any time; when the detected model list is empty, Enter re-runs detection and lists every model the provider returns.
 
 Linux and Tmux are supported. The TUI uses the full terminal in place, starts at the top, and does not open an external terminal or alternate screen; resize events are handled, PageUp/PageDown scroll by one visible transcript page, and Tmux shows a short compatibility hint below the composer. In Tmux copy mode, use the Tmux prefix followed by PageUp/PageDown; outside copy mode the keys go directly to PithGrid.
 
@@ -94,9 +98,10 @@ Other environment variables:
 
 - `OPENAI_MAX_TOKENS`, `ANTHROPIC_MAX_TOKENS`, `GEMINI_MAX_TOKENS` set request output limits.
 - `PITHGRID_INCLUDE_USAGE=0` disables OpenAI's `stream_options.include_usage` for compatible servers that reject it.
-- `PITHGRID_MAX_STEPS` caps model/tool iterations per user turn (default 12).
+- `PITHGRID_MAX_STEPS` caps model/tool iterations per user turn (default 100).
+- `PITHGRID_LLM_RETRIES` retries transient provider failures (connection drops, malformed streams, rate limits, `invalid.response`-style errors) before giving up (default 3). Partial replies are kept and the model is asked to continue instead of ending the turn.
 - `PITHGRID_INPUT_PRICE`, `PITHGRID_OUTPUT_PRICE`, `PITHGRID_CACHE_READ_PRICE` and `PITHGRID_CACHE_WRITE_PRICE` are USD per 1M tokens, used for cost events (default 0; cache prices default to 0.1x/1.25x input when unset).
-- `PITHGRID_PRUNE_AFTER_TURNS` (default 2), `PITHGRID_PRUNE_MIN_CHARS` (default 256).
+- `PITHGRID_PRUNE_AFTER_TURNS` (default 6), `PITHGRID_PRUNE_MIN_CHARS` (default 1024). Raising these keeps more tool output in context at the cost of tokens.
 - `PITHGRID_REPO_MAP_TOKENS` is the approximate repo-map budget; `0` disables the map (default 1000).
 
 CLI commands: `/help`, `/compact`, `/quit`; approval answers: `y`/`yes` or `n`/`no` (`e`/`evet`, `h`/`hayır` also work).

@@ -1,15 +1,23 @@
-use std::{collections::{BTreeMap, VecDeque}, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::time::{sleep_until, Instant};
 
 use crate::approver;
 use crate::context_pruner::{ContextPruner, DEFAULT_MIN_OUTPUT_CHARS, DEFAULT_RETAIN_TURNS};
 use crate::subagent;
 use crate::event::{AgentEvent, CostUpdate, UserCommand};
-use crate::llm::{ChatMessage, ChatRequest, LlmEvent, LlmProvider, Role, ToolCall, Usage};
+use crate::llm::{
+    ChatMessage, ChatRequest, LlmError, LlmEvent, LlmProvider, Role, ToolCall, Usage,
+};
 use crate::permissions::{decide, Decision, PermissionMode};
 use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
@@ -20,6 +28,20 @@ use crate::tools::{ToolOutcome, ToolRegistry};
 const COMPACTION_PROMPT: &str = "Summarize the conversation so far for a coding agent. \
 Preserve the user's goals, decisions, files and paths touched, commands run and their \
 outcomes, open TODOs, and constraints. Be concise but technical. Reply with only the summary.";
+
+/// Default model/tool iterations per user turn. Coding work often needs many
+/// read/patch/exec cycles, so the cap is deliberately generous; a runaway
+/// loop is still bounded and `PITHGRID_MAX_STEPS` can tighten it.
+pub const DEFAULT_MAX_STEPS: usize = 100;
+/// Default number of retries for transient provider failures.
+pub const DEFAULT_LLM_RETRIES: usize = 3;
+const RETRY_BASE_DELAY_MS: u64 = 400;
+const RETRY_MAX_DELAY_MS: u64 = 4_000;
+/// Sent to the model when a stream dies after partial output so the turn
+/// continues instead of ending at a provider glitch.
+const CONTINUE_AFTER_ERROR: &str = "The previous reply was interrupted by a transient \
+provider error. Continue exactly where you stopped and do not repeat work that is already \
+complete.";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pricing {
@@ -49,6 +71,8 @@ pub struct AgentConfig {
     /// filter applies in every mode.
     pub mode: PermissionMode,
     pub max_steps: usize,
+    /// How many times a transient provider failure is retried per step.
+    pub llm_retries: usize,
     pub pricing: Pricing,
     /// Raw tool output is kept for this many completed turns before aging out.
     pub prune_after_turns: usize,
@@ -63,7 +87,8 @@ impl AgentConfig {
         Self {
             workspace: workspace.into(),
             mode: PermissionMode::default(),
-            max_steps: 12,
+            max_steps: DEFAULT_MAX_STEPS,
+            llm_retries: DEFAULT_LLM_RETRIES,
             pricing: Pricing::default(),
             prune_after_turns: DEFAULT_RETAIN_TURNS,
             prune_min_chars: DEFAULT_MIN_OUTPUT_CHARS,
@@ -155,6 +180,7 @@ impl Agent {
         );
         let mut session_usd = 0.0;
         let mut queued = VecDeque::new();
+        let mut titled = false;
 
         while let Some(command) = match queued.pop_front() {
             Some(command) => Some(command),
@@ -182,6 +208,10 @@ impl Agent {
                     if outcome == TurnOutcome::Quit {
                         break;
                     }
+                    if !titled {
+                        titled = true;
+                        self.generate_title(&messages, &events, &session).await?;
+                    }
                 }
                 UserCommand::Compact => {
                     self.compact(
@@ -208,6 +238,194 @@ impl Agent {
         Ok(())
     }
 
+    /// Asks the model for a short session title once, after the first turn.
+    /// Title generation is best-effort: any failure is ignored.
+    async fn generate_title(
+        &self,
+        messages: &[ChatMessage],
+        events: &Sender<AgentEvent>,
+        session: &Option<Session>,
+    ) -> Result<(), AgentError> {
+        let Some(session) = session else {
+            return Ok(());
+        };
+        if session.title().ok().flatten().is_some() {
+            return Ok(());
+        }
+        let Some(first) = messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .and_then(|message| message.content.as_deref())
+        else {
+            return Ok(());
+        };
+        let excerpt: String = first.chars().take(1_200).collect();
+        let request = ChatRequest {
+            messages: vec![
+                ChatMessage::system(
+                    "Write a short title (3-6 words) for this coding session. \
+                     Reply with the title only: no quotes and no trailing punctuation.",
+                ),
+                ChatMessage::user(format!("First request:\n{excerpt}")),
+            ],
+            tools: Vec::new(),
+        };
+        let Ok(Ok(mut stream)) = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.provider.stream_chat(request),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+
+        let mut title = String::new();
+        let collect = async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(LlmEvent::Delta(delta)) => title.push_str(&delta),
+                    Ok(LlmEvent::Done) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), collect).await;
+
+        let title = clean_title(&title);
+        if title.is_empty() {
+            return Ok(());
+        }
+        let _ = session.append_title(&title);
+        emit(events, AgentEvent::SessionTitled { title }).await?;
+        Ok(())
+    }
+
+    /// Runs one model request and consumes its stream, honoring cancel/quit
+    /// while it is in flight. The outcome is returned rather than acted on so
+    /// the caller can retry transient provider failures.
+    async fn stream_step(
+        &self,
+        request: ChatRequest,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<StepResult, AgentError> {
+        let mut stream = loop {
+            tokio::select! {
+                biased;
+                result = self.provider.stream_chat(request.clone()) => {
+                    match result {
+                        Ok(stream) => break stream,
+                        Err(error) => {
+                            return Ok(StepResult::Failed {
+                                error,
+                                text: String::new(),
+                                thinking: String::new(),
+                            });
+                        }
+                    }
+                }
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => {
+                            return Ok(StepResult::Cancelled {
+                                text: String::new(),
+                                thinking: String::new(),
+                            });
+                        }
+                        Some(UserCommand::Quit) => return Ok(StepResult::Quit),
+                        Some(other) => queued.push_back(other),
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+            }
+        };
+
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut thinking_signature = String::new();
+        let mut partial_calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
+        let mut usage: Option<Usage> = None;
+
+        loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => {
+                            return Ok(StepResult::Cancelled { text, thinking });
+                        }
+                        Some(UserCommand::Quit) => return Ok(StepResult::Quit),
+                        Some(other) => queued.push_back(other),
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+                item = stream.next() => {
+                    let Some(item) = item else {
+                        break;
+                    };
+                    match item {
+                        Ok(LlmEvent::Delta(delta)) => {
+                            if !delta.is_empty() {
+                                text.push_str(&delta);
+                                emit(events, AgentEvent::TokenStream(delta)).await?;
+                            }
+                        }
+                        Ok(LlmEvent::Thinking(delta)) => {
+                            if !delta.is_empty() {
+                                thinking.push_str(&delta);
+                                emit(events, AgentEvent::Thinking(delta)).await?;
+                            }
+                        }
+                        Ok(LlmEvent::ThinkingSignature(signature)) => {
+                            thinking_signature.push_str(&signature);
+                        }
+                        Ok(LlmEvent::ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        }) => {
+                            let call = partial_calls.entry(index).or_default();
+                            if let Some(id) = id {
+                                call.id.push_str(&id);
+                            }
+                            if let Some(name) = name {
+                                call.name.push_str(&name);
+                            }
+                            if let Some(arguments) = arguments {
+                                call.arguments.push_str(&arguments);
+                            }
+                        }
+                        Ok(LlmEvent::Usage(value)) => {
+                            usage = Some(match usage {
+                                Some(existing) => existing.merge(value),
+                                None => value,
+                            });
+                        }
+                        Ok(LlmEvent::Done) => break,
+                        Err(error) => {
+                            return Ok(StepResult::Failed {
+                                error,
+                                text,
+                                thinking,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(StepResult::Complete {
+            text,
+            thinking,
+            thinking_signature,
+            partial_calls,
+            usage,
+        })
+    }
+
     async fn run_turn(
         &self,
         messages: &mut Vec<ChatMessage>,
@@ -218,135 +436,126 @@ impl Agent {
         session: &mut Option<Session>,
         queued: &mut VecDeque<UserCommand>,
     ) -> Result<TurnOutcome, AgentError> {
-        for _ in 0..self.config.max_steps {
+        let mut recoveries = 0usize;
+        'steps: for _ in 0..self.config.max_steps {
             pruner.prune(messages);
             let request = ChatRequest {
                 messages: messages.clone(),
                 tools: self.tools.specs(),
             };
-            let mut stream = loop {
-                tokio::select! {
-                    biased;
-                    result = self.provider.stream_chat(request.clone()) => {
-                        break match result {
-                            Ok(stream) => stream,
-                            Err(error) => {
-                                emit(events, AgentEvent::Error(format!("LLM: {error}"))).await?;
-                                emit(events, AgentEvent::TurnDone).await?;
-                                return Ok(TurnOutcome::Continue);
+            let mut attempts = 0usize;
+
+            let (text, thinking, thinking_signature, partial_calls, usage) = loop {
+                match self
+                    .stream_step(request.clone(), commands, events, queued)
+                    .await?
+                {
+                    StepResult::Complete {
+                        text,
+                        thinking,
+                        thinking_signature,
+                        partial_calls,
+                        usage,
+                    } => {
+                        if text.is_empty()
+                            && partial_calls.is_empty()
+                            && attempts < self.config.llm_retries
+                        {
+                            attempts += 1;
+                            emit(
+                                events,
+                                AgentEvent::Notice(format!(
+                                    "empty model response; retrying ({}/{})",
+                                    attempts, self.config.llm_retries
+                                )),
+                            )
+                            .await?;
+                            match retry_backoff(attempts - 1, commands, queued).await? {
+                                RetryWait::Elapsed => continue,
+                                RetryWait::Cancel => {
+                                    emit(events, AgentEvent::TurnDone).await?;
+                                    return Ok(TurnOutcome::Continue);
+                                }
+                                RetryWait::Quit => return Ok(TurnOutcome::Quit),
                             }
-                        };
-                    }
-                    command = commands.recv() => {
-                        match command {
-                            Some(UserCommand::Cancel) => {
-                                emit(events, AgentEvent::TurnDone).await?;
-                                return Ok(TurnOutcome::Continue);
-                            }
-                            Some(UserCommand::Quit) => return Ok(TurnOutcome::Quit),
-                            Some(other) => queued.push_back(other),
-                            None => return Err(AgentError::CommandClosed),
                         }
+                        break (text, thinking, thinking_signature, partial_calls, usage);
+                    }
+                    StepResult::Cancelled { text, thinking } => {
+                        if !text.is_empty() {
+                            push_message(
+                                messages,
+                                session,
+                                assistant_with_thinking(text, &thinking, "", Vec::new()),
+                            );
+                        }
+                        emit(events, AgentEvent::TurnDone).await?;
+                        return Ok(TurnOutcome::Continue);
+                    }
+                    StepResult::Quit => return Ok(TurnOutcome::Quit),
+                    StepResult::Failed {
+                        error,
+                        text,
+                        thinking,
+                    } => {
+                        if error.is_retryable() && attempts < self.config.llm_retries {
+                            attempts += 1;
+                            emit(
+                                events,
+                                AgentEvent::Notice(format!(
+                                    "LLM error ({error}); retrying ({}/{})",
+                                    attempts, self.config.llm_retries
+                                )),
+                            )
+                            .await?;
+                            match retry_backoff(attempts - 1, commands, queued).await? {
+                                RetryWait::Elapsed => {}
+                                RetryWait::Cancel => {
+                                    emit(events, AgentEvent::TurnDone).await?;
+                                    return Ok(TurnOutcome::Continue);
+                                }
+                                RetryWait::Quit => return Ok(TurnOutcome::Quit),
+                            }
+                            if text.is_empty() {
+                                // Nothing reached the client, so replaying
+                                // the same request is safe.
+                                continue;
+                            }
+                            // Part of the reply was already shown. Keep it
+                            // and ask the model to continue rather than
+                            // replaying tokens or dropping the turn.
+                            if recoveries < self.config.llm_retries {
+                                recoveries += 1;
+                                push_message(
+                                    messages,
+                                    session,
+                                    assistant_with_thinking(text, &thinking, "", Vec::new()),
+                                );
+                                push_message(
+                                    messages,
+                                    session,
+                                    ChatMessage::user(CONTINUE_AFTER_ERROR),
+                                );
+                                continue 'steps;
+                            }
+                        }
+                        if !text.is_empty() {
+                            push_message(
+                                messages,
+                                session,
+                                assistant_with_thinking(text, &thinking, "", Vec::new()),
+                            );
+                        }
+                        emit(events, AgentEvent::Error(format!("LLM: {error}"))).await?;
+                        emit(events, AgentEvent::TurnDone).await?;
+                        return Ok(TurnOutcome::Continue);
                     }
                 }
             };
 
-            let mut text = String::new();
-            let mut thinking = String::new();
-            let mut thinking_signature = String::new();
-            let mut partial_calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
-            let mut usage: Option<Usage> = None;
-            let mut stream_error = None;
-
-            let mut cancelled = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    command = commands.recv() => {
-                        match command {
-                            Some(UserCommand::Cancel) => {
-                                cancelled = true;
-                                break;
-                            }
-                            Some(UserCommand::Quit) => return Ok(TurnOutcome::Quit),
-                            Some(other) => queued.push_back(other),
-                            None => return Err(AgentError::CommandClosed),
-                        }
-                    }
-                    item = stream.next() => {
-                        let Some(item) = item else {
-                            break;
-                        };
-                        match item {
-                            Ok(LlmEvent::Delta(delta)) => {
-                                if !delta.is_empty() {
-                                    text.push_str(&delta);
-                                    emit(events, AgentEvent::TokenStream(delta)).await?;
-                                }
-                            }
-                            Ok(LlmEvent::Thinking(delta)) => {
-                                if !delta.is_empty() {
-                                    thinking.push_str(&delta);
-                                    emit(events, AgentEvent::Thinking(delta)).await?;
-                                }
-                            }
-                            Ok(LlmEvent::ThinkingSignature(signature)) => {
-                                thinking_signature.push_str(&signature);
-                            }
-                            Ok(LlmEvent::ToolCallDelta {
-                                index,
-                                id,
-                                name,
-                                arguments,
-                            }) => {
-                                let call = partial_calls.entry(index).or_default();
-                                if let Some(id) = id {
-                                    call.id.push_str(&id);
-                                }
-                                if let Some(name) = name {
-                                    call.name.push_str(&name);
-                                }
-                                if let Some(arguments) = arguments {
-                                    call.arguments.push_str(&arguments);
-                                }
-                            }
-                            Ok(LlmEvent::Usage(value)) => {
-                                usage = Some(match usage {
-                                    Some(existing) => existing.merge(value),
-                                    None => value,
-                                });
-                            }
-                            Ok(LlmEvent::Done) => break,
-                            Err(error) => {
-                                stream_error = Some(error);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
             if let Some(usage) = usage {
                 let update = cost_update(usage, self.config.pricing, session_usd);
                 emit(events, AgentEvent::CostUpdate(update)).await?;
-            }
-
-            if cancelled {
-                if !text.is_empty() {
-                    push_message(
-                        messages,
-                        session,
-                        assistant_with_thinking(text, &thinking, &thinking_signature, Vec::new()),
-                    );
-                }
-                emit(events, AgentEvent::TurnDone).await?;
-                return Ok(TurnOutcome::Continue);
-            }
-
-            if let Some(error) = stream_error {
-                emit(events, AgentEvent::Error(format!("LLM stream: {error}"))).await?;
-                emit(events, AgentEvent::TurnDone).await?;
-                return Ok(TurnOutcome::Continue);
             }
 
             let calls = match assemble_calls(partial_calls) {
@@ -377,7 +586,7 @@ impl Agent {
                 session,
                 assistant_with_thinking(text, &thinking, &thinking_signature, calls.clone()),
             );
-            for call in calls {
+            for (index, call) in calls.iter().enumerate() {
                 let arguments = match serde_json::from_str::<Value>(&call.arguments) {
                     Ok(arguments) => arguments,
                     Err(error) => {
@@ -401,8 +610,12 @@ impl Agent {
                             },
                         )
                         .await?;
-                        pruner.record(&call, &Value::Null, &output, true);
-                        push_message(messages, session, ChatMessage::tool(call.id, output));
+                        pruner.record(call, &Value::Null, &output, true);
+                        push_message(
+                            messages,
+                            session,
+                            ChatMessage::tool(call.id.clone(), output),
+                        );
                         continue;
                     }
                 };
@@ -418,7 +631,7 @@ impl Agent {
                 .await?;
 
                 let execution = if call.name == "ask_user" {                    match self
-                        .request_answer(&call, &arguments, commands, events)
+                        .request_answer(call, &arguments, commands, events)
                         .await?
                     {
                         Answer::Received(text) => ToolExecution::Done(ToolOutcome {
@@ -432,8 +645,16 @@ impl Agent {
                                 session,
                                 pruner,
                                 events,
-                                &call,
+                                call,
                                 &arguments,
+                            )
+                            .await?;
+                            interrupt_remaining(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                &calls[index + 1..],
                             )
                             .await?;
                             return Ok(TurnOutcome::Quit);
@@ -482,8 +703,16 @@ impl Agent {
                                 session,
                                 pruner,
                                 events,
-                                &call,
+                                call,
                                 &arguments,
+                            )
+                            .await?;
+                            interrupt_remaining(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                &calls[index + 1..],
                             )
                             .await?;
                             return Ok(TurnOutcome::Quit);
@@ -515,8 +744,16 @@ impl Agent {
                                 session,
                                 pruner,
                                 events,
-                                &call,
+                                call,
                                 &arguments,
+                            )
+                            .await?;
+                            interrupt_remaining(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                &calls[index + 1..],
                             )
                             .await?;
                             return Ok(TurnOutcome::Quit);
@@ -525,7 +762,7 @@ impl Agent {
                 } else {
                     match decide(self.config.mode, &call.name, &arguments).await {
                         Decision::Allow => {
-                            execute_with_cancel(&self.tools, &call, commands, queued).await?
+                            execute_with_cancel(&self.tools, call, commands, queued).await?
                         }
                         Decision::Reject(reason) => ToolExecution::Done(ToolOutcome {
                             output: reason,
@@ -533,15 +770,15 @@ impl Agent {
                         }),
                         Decision::AskUser => {
                             match self
-                                .request_approval(&call, &arguments, commands, events)
+                                .request_approval(call, &arguments, commands, events)
                                 .await?
                             {
                                 Approval::Allow => {
-                                    execute_with_cancel(&self.tools, &call, commands, queued)
+                                    execute_with_cancel(&self.tools, call, commands, queued)
                                         .await?
                                 }
-                                Approval::Deny => ToolExecution::Done(ToolOutcome {
-                                    output: "denied by user".into(),
+                                Approval::Deny(reason) => ToolExecution::Done(ToolOutcome {
+                                    output: denied_by_user(reason),
                                     is_error: true,
                                 }),
                                 Approval::Cancel => ToolExecution::Cancelled,
@@ -551,8 +788,16 @@ impl Agent {
                                         session,
                                         pruner,
                                         events,
-                                        &call,
+                                        call,
                                         &arguments,
+                                    )
+                                    .await?;
+                                    interrupt_remaining(
+                                        messages,
+                                        session,
+                                        pruner,
+                                        events,
+                                        &calls[index + 1..],
                                     )
                                     .await?;
                                     return Ok(TurnOutcome::Quit);
@@ -563,7 +808,7 @@ impl Agent {
                             match self
                                 .request_approver(
                                     messages,
-                                    &call,
+                                    call,
                                     &arguments,
                                     commands,
                                     events,
@@ -572,10 +817,10 @@ impl Agent {
                                 .await?
                             {
                                 Approval::Allow => {
-                                    execute_with_cancel(&self.tools, &call, commands, queued)
+                                    execute_with_cancel(&self.tools, call, commands, queued)
                                         .await?
                                 }
-                                Approval::Deny => ToolExecution::Done(ToolOutcome {
+                                Approval::Deny(_) => ToolExecution::Done(ToolOutcome {
                                     output: "denied by the approver; ask the user or propose a \
                                              smaller change"
                                         .into(),
@@ -588,8 +833,16 @@ impl Agent {
                                         session,
                                         pruner,
                                         events,
-                                        &call,
+                                        call,
                                         &arguments,
+                                    )
+                                    .await?;
+                                    interrupt_remaining(
+                                        messages,
+                                        session,
+                                        pruner,
+                                        events,
+                                        &calls[index + 1..],
                                     )
                                     .await?;
                                     return Ok(TurnOutcome::Quit);
@@ -611,8 +864,16 @@ impl Agent {
                             session,
                             pruner,
                             events,
-                            &call,
+                            call,
                             &arguments,
+                        )
+                        .await?;
+                        interrupt_remaining(
+                            messages,
+                            session,
+                            pruner,
+                            events,
+                            &calls[index + 1..],
                         )
                         .await?;
                         return Ok(TurnOutcome::Quit);
@@ -629,13 +890,21 @@ impl Agent {
                     },
                 )
                 .await?;
-                pruner.record(&call, &arguments, &outcome.output, outcome.is_error);
+                pruner.record(call, &arguments, &outcome.output, outcome.is_error);
                 push_message(
                     messages,
                     session,
-                    ChatMessage::tool(call.id, outcome.output),
+                    ChatMessage::tool(call.id.clone(), outcome.output),
                 );
                 if cancelled {
+                    interrupt_remaining(
+                        messages,
+                        session,
+                        pruner,
+                        events,
+                        &calls[index + 1..],
+                    )
+                    .await?;
                     emit(events, AgentEvent::TurnDone).await?;
                     return Ok(TurnOutcome::Continue);
                 }
@@ -841,11 +1110,15 @@ impl Agent {
 
         loop {
             match commands.recv().await {
-                Some(UserCommand::Approve { id, allowed }) if id == call.id => {
+                Some(UserCommand::Approve {
+                    id,
+                    allowed,
+                    reason,
+                }) if id == call.id => {
                     return Ok(if allowed {
                         Approval::Allow
                     } else {
-                        Approval::Deny
+                        Approval::Deny(reason)
                     });
                 }
                 Some(UserCommand::Approve { .. }) => {
@@ -1122,7 +1395,7 @@ impl Agent {
                 }
                 Ok(match verdict {
                     approver::Verdict::Allow => Approval::Allow,
-                    approver::Verdict::Deny => Approval::Deny,
+                    approver::Verdict::Deny => Approval::Deny(None),
                     approver::Verdict::Escalate => {
                         self.request_approval(call, arguments, commands, events)
                             .await?
@@ -1247,16 +1520,71 @@ async fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> Result<(), Agen
     events.send(event).await.map_err(|_| AgentError::EventClosed)
 }
 
+/// Outcome of one model request, before the agent decides whether to retry.
+enum StepResult {
+    Complete {
+        text: String,
+        thinking: String,
+        thinking_signature: String,
+        partial_calls: BTreeMap<usize, PartialCall>,
+        usage: Option<Usage>,
+    },
+    Cancelled {
+        text: String,
+        thinking: String,
+    },
+    Failed {
+        error: LlmError,
+        text: String,
+        thinking: String,
+    },
+    Quit,
+}
+
+enum RetryWait {
+    Elapsed,
+    Cancel,
+    Quit,
+}
+
+/// Sleeps before a retry while still honoring cancel/quit commands.
+async fn retry_backoff(
+    attempt: usize,
+    commands: &mut Receiver<UserCommand>,
+    queued: &mut VecDeque<UserCommand>,
+) -> Result<RetryWait, AgentError> {
+    let delay = Duration::from_millis(
+        RETRY_BASE_DELAY_MS
+            .saturating_mul(1u64 << attempt.min(4))
+            .min(RETRY_MAX_DELAY_MS),
+    );
+    let deadline = Instant::now() + delay;
+    loop {
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => return Ok(RetryWait::Elapsed),
+            command = commands.recv() => {
+                match command {
+                    Some(UserCommand::Cancel) => return Ok(RetryWait::Cancel),
+                    Some(UserCommand::Quit) => return Ok(RetryWait::Quit),
+                    Some(other) => queued.push_back(other),
+                    None => return Err(AgentError::CommandClosed),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnOutcome {
     Continue,
     Quit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Approval {
     Allow,
-    Deny,
+    Deny(Option<String>),
     Cancel,
     Quit,
 }
@@ -1307,6 +1635,48 @@ async fn record_interrupted_call(
     pruner.record(call, arguments, &output, true);
     push_message(messages, session, ChatMessage::tool(call.id.clone(), output));
     Ok(())
+}
+
+/// Records interrupted results for every remaining call in a batch. Without
+/// this the assistant message keeps tool calls that never get a result, and
+/// the next provider request rejects the transcript.
+async fn interrupt_remaining(
+    messages: &mut Vec<ChatMessage>,
+    session: &mut Option<Session>,
+    pruner: &mut ContextPruner,
+    events: &Sender<AgentEvent>,
+    calls: &[ToolCall],
+) -> Result<(), AgentError> {
+    for call in calls {
+        record_interrupted_call(messages, session, pruner, events, call, &Value::Null).await?;
+    }
+    Ok(())
+}
+
+/// Normalizes a model-written session title: one line, no wrapping quotes or
+/// trailing punctuation, collapsed whitespace and a hard length cap.
+fn clean_title(raw: &str) -> String {
+    let first = raw.lines().next().unwrap_or_default().trim();
+    let unquoted = first.trim_matches(|character| {
+        matches!(character, '"' | '\'' | '`' | '“' | '”' | '‘' | '’')
+    });
+    let trimmed = unquoted
+        .trim_end_matches(|character: char| matches!(character, '.' | '!' | ':' | ';' | ','))
+        .trim();
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(60).collect()
+}
+
+/// Tool output for a user denial, preserving an optional reason so the model
+/// can adjust its plan instead of retrying the same call.
+fn denied_by_user(reason: Option<String>) -> String {
+    match reason
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty())
+    {
+        Some(reason) => format!("denied by user: {reason}"),
+        None => "denied by user".into(),
+    }
 }
 
 /// Builds the assistant message, preserving reasoning text and its signature
@@ -1623,6 +1993,7 @@ mod tests {
             .send(UserCommand::Approve {
                 id: approval_id,
                 allowed: true,
+                reason: None,
             })
             .await
             .unwrap();
@@ -1664,6 +2035,7 @@ mod tests {
                         .send(UserCommand::Approve {
                             id,
                             allowed: false,
+                            reason: Some("keep the public API stable".into()),
                         })
                         .await
                         .unwrap();
@@ -1675,7 +2047,11 @@ mod tests {
         }
         seen.extend(until_done(&mut events).await);
 
-        assert!(has_tool_result(&seen, "denied by user", true));
+        assert!(has_tool_result(
+            &seen,
+            "denied by user: keep the public API stable",
+            true
+        ));
         assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
 
         commands.send(UserCommand::Quit).await.unwrap();
@@ -1886,6 +2262,65 @@ mod tests {
             seen.push(event);
         }
         assert!(has_tool_result(&seen, "interrupted by user", true));
+    }
+
+    #[tokio::test]
+    async fn quitting_a_tool_batch_records_every_call() {
+        let dir = TestDir::new();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let provider = ScriptedProvider::new(vec![vec![
+            LlmEvent::ToolCallDelta {
+                index: 0,
+                id: Some("c1".into()),
+                name: Some("patch_file".into()),
+                arguments: Some(r#"{"path":"a.txt","search":"x","replace":"y"}"#.into()),
+            },
+            LlmEvent::ToolCallDelta {
+                index: 1,
+                id: Some("c2".into()),
+                name: Some("patch_file".into()),
+                arguments: Some(r#"{"path":"a.txt","search":"y","replace":"z"}"#.into()),
+            },
+            LlmEvent::Done,
+        ]]);
+        let agent = Agent::new(Arc::new(provider), AgentConfig::new(dir.path())).unwrap();
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = mpsc::channel(32);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+
+        commands
+            .send(UserCommand::Prompt("patch it twice".into()))
+            .await
+            .unwrap();
+        loop {
+            let event = next_event(&mut events).await;
+            if matches!(event, AgentEvent::ApprovalRequired { .. }) {
+                break;
+            }
+        }
+        commands.send(UserCommand::Quit).await.unwrap();
+
+        task.await.unwrap().unwrap();
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        let interrupted = seen
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::ToolResult {
+                        output,
+                        is_error: true,
+                        ..
+                    } if output == "interrupted by user"
+                )
+            })
+            .count();
+        // Both calls in the batch must get a result, otherwise the next
+        // provider request rejects the transcript.
+        assert_eq!(interrupted, 2);
     }
 
     #[tokio::test]

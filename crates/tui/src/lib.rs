@@ -4,6 +4,7 @@
 mod app;
 mod cli;
 mod input;
+mod markdown;
 mod providers;
 mod terminal;
 mod ui;

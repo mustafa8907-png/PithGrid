@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use pithgrid_core::{
     Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing, RepoMap,
     Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider, UserCommand,
+    DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
@@ -24,6 +25,7 @@ const HELP: &str = "PithGrid TUI commands:\n\
   /model      connect a provider and choose a model\n\
   /update     check for and install the latest release\n\
   /thinking   select thinking effort (Auto/Low/Medium/High)\n\
+  /effort     alias for /thinking\n\
   /quit       exit (also /q)\n\
   \n\
   Enter sends; Shift+Enter inserts a newline.\n\
@@ -31,7 +33,7 @@ const HELP: &str = "PithGrid TUI commands:\n\
   PgUp/PgDn or mouse wheel scroll the chat.\n\
   Click a tool/thinking block, or press Ctrl+t, to expand it.\n\
   Press Esc once, then Esc again, to stop the active model.\n\
-  Approvals: Y/E allow, N/H deny, A auto-approve this session.\n\
+  Approvals: ↑/↓ picks Allow, Allow for this session, Deny or Deny for a reason.\n\
   Ctrl+C, or Esc on an empty prompt, exits PithGrid.";
 
 #[derive(Debug, Clone, Copy)]
@@ -119,7 +121,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = AgentConfig::new(&workspace);
     config.mode = options.mode;
-    config.max_steps = env_usize("PITHGRID_MAX_STEPS", 12)?.max(1);
+    config.max_steps = env_usize("PITHGRID_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
+    config.llm_retries = env_usize("PITHGRID_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
     config.prune_after_turns =
         env_usize("PITHGRID_PRUNE_AFTER_TURNS", config.prune_after_turns)?.max(1);
     config.prune_min_chars = env_usize("PITHGRID_PRUNE_MIN_CHARS", config.prune_min_chars)?;
@@ -188,6 +191,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut app = App::new(provider_name, provider_model, repo_map_tokens, session_id);
+    app.session_title = runtime
+        .session
+        .as_ref()
+        .and_then(|session| session.title().ok().flatten());
     app.auto_approve_session = options.auto_approve;
     app.workspace = runtime.workspace.display().to_string();
     app.tmux = env::var("TMUX").is_ok_and(|value| !value.trim().is_empty());
@@ -301,6 +308,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .send(UserCommand::Approve {
                                 id: request.id,
                                 allowed: true,
+                                reason: None,
                             })
                             .await?;
                     } else {
@@ -369,11 +377,19 @@ async fn handle_action(
                 return Ok(true);
             }
         }
-        Action::Approve { id, allowed } => {
+        Action::Approve {
+            id,
+            allowed,
+            reason,
+        } => {
             runtime
                 .agent
                 .command_tx
-                .send(UserCommand::Approve { id, allowed })
+                .send(UserCommand::Approve {
+                    id,
+                    allowed,
+                    reason,
+                })
                 .await?;
         }
         Action::Answer { id, text } => {
@@ -440,7 +456,7 @@ async fn submit_command(
             app.model,
             app.repo_map_tokens
         )),
-        "/model" | "/models" => {
+        "/model" => {
             if let Some(connection) = runtime.connection.clone() {
                 app.start_model_fetch(connection.clone());
                 let tx = fetch_tx.clone();
@@ -451,17 +467,16 @@ async fn submit_command(
                 app.open_models();
             }
         }
-        "/thinking" => app.open_thinking(),
+        // Always reachable so a new provider (including a custom
+        // OpenAI-compatible endpoint) can be connected while one is active.
+        "/models" => app.open_models(),
+        "/thinking" | "/effort" => app.open_thinking(),
         "/update" => start_update(app, runtime, update_tx),
         "/sessions" => {
             let manager = SessionManager::new(&runtime.workspace);
-            let mut ids: Vec<String> = manager
-                .list()?
-                .into_iter()
-                .map(|session| session.id().to_string())
-                .collect();
-            ids.reverse();
-            app.open_sessions(ids);
+            let mut entries = manager.summaries()?;
+            entries.reverse();
+            app.open_sessions(entries);
         }
         "/skills" => {
             let registry = SkillRegistry::discover(&runtime.workspace);
@@ -646,6 +661,12 @@ async fn restart_agent(
     runtime.session = session;
     runtime.connection = connection;
     app.set_provider(provider_name, provider_model, session_id);
+    app.set_session_title(
+        runtime
+            .session
+            .as_ref()
+            .and_then(|session| session.title().ok().flatten()),
+    );
     if restore_chat {
         app.restore_history(&history);
     }
@@ -800,7 +821,7 @@ fn print_help() {
               PITHGRID_REPO_MAP_TOKENS (0 disables the repo map)\n\
               PITHGRID_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /help, /model, /update, /thinking, /quit, /q\n\
+         commands: /about, /new, /sessions, /compact, /help, /model, /models, /update, /thinking, /effort, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );

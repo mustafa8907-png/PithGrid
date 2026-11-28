@@ -18,7 +18,8 @@ use crate::permissions::{decide, Decision, PermissionMode};
 use crate::tools::{ToolOutcome, ToolRegistry};
 
 /// Sub-agents work in bounded bursts; a report is due well before this.
-const MAX_STEPS: usize = 8;
+/// The budget is generous enough for multi-file investigation.
+const MAX_STEPS: usize = 32;
 const SUBAGENT_PROMPT: &str = "You are an isolated sub-agent. Complete the task you were \
 given and reply with a concise technical report: what you found or changed, with file paths \
 and evidence. You cannot ask the user questions; state assumptions in the report instead.";

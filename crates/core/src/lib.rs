@@ -17,7 +17,7 @@ pub mod skills;
 pub mod subagent;
 pub mod tools;
 
-pub use agent::{Agent, AgentConfig, AgentError, Pricing};
+pub use agent::{Agent, AgentConfig, AgentError, Pricing, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS};
 pub use context_pruner::ContextPruner;
 pub use event::{AgentEvent, CostUpdate, UserCommand};
 pub use permissions::{Decision, PermissionMode};
@@ -32,6 +32,6 @@ pub use providers::{
     OpenAiProvider, ProviderKind,
 };
 pub use repo_map::RepoMap;
-pub use session::{Session, SessionManager, SessionRecord, COMPACTED_SUMMARY_PREFIX};
+pub use session::{Session, SessionManager, SessionRecord, SessionSummary, COMPACTED_SUMMARY_PREFIX};
 pub use skills::{Skill, SkillRegistry};
 pub use tools::{ToolOutcome, ToolRegistry};

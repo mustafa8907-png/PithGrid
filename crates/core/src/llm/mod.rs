@@ -193,10 +193,60 @@ pub enum LlmError {
     Config(String),
 }
 
+impl LlmError {
+    /// Whether retrying the same request can plausibly succeed.
+    ///
+    /// Connection drops, malformed/truncated streams and temporary provider
+    /// errors (rate limits, 5xx, "invalid response" style gateway failures)
+    /// are worth another attempt. Authentication, permission and
+    /// configuration problems are not: they need the user to fix something.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::Protocol(_) => true,
+            Self::Config(_) => false,
+            Self::Api(message) => {
+                let message = message.to_ascii_lowercase();
+                const PERMANENT: [&str; 9] = [
+                    "401",
+                    "403",
+                    "unauthorized",
+                    "forbidden",
+                    "invalid api key",
+                    "incorrect api key",
+                    "authentication",
+                    "permission",
+                    "not found",
+                ];
+                !PERMANENT.iter().any(|needle| message.contains(needle))
+            }
+        }
+    }
+}
+
 /// Object-safe provider boundary. Add Anthropic, Gemini or Ollama by
 /// implementing this trait; the agent loop stays unchanged.
 pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
     fn model(&self) -> &str;
     fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LlmError;
+
+    #[test]
+    fn transient_failures_are_retryable() {
+        assert!(LlmError::Transport("connection reset".into()).is_retryable());
+        assert!(LlmError::Protocol("invalid SSE JSON".into()).is_retryable());
+        assert!(LlmError::Api("HTTP 429: rate limited".into()).is_retryable());
+        assert!(LlmError::Api("invalid.response".into()).is_retryable());
+    }
+
+    #[test]
+    fn configuration_and_auth_failures_are_not_retryable() {
+        assert!(!LlmError::Config("missing key".into()).is_retryable());
+        assert!(!LlmError::Api("HTTP 401: unauthorized".into()).is_retryable());
+        assert!(!LlmError::Api("403 forbidden".into()).is_retryable());
+    }
 }

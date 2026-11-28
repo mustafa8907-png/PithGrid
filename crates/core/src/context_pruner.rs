@@ -4,8 +4,8 @@ use serde_json::Value;
 
 use crate::llm::{ChatMessage, Role, ToolCall};
 
-pub const DEFAULT_RETAIN_TURNS: usize = 2;
-pub const DEFAULT_MIN_OUTPUT_CHARS: usize = 256;
+pub const DEFAULT_RETAIN_TURNS: usize = 6;
+pub const DEFAULT_MIN_OUTPUT_CHARS: usize = 1_024;
 
 /// Replaces stale or duplicate tool output with a one-line breadcrumb.
 ///
