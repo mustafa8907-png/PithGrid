@@ -13,6 +13,7 @@ pub mod prompt;
 pub mod providers;
 pub mod repo_map;
 pub mod session;
+pub mod skills;
 pub mod subagent;
 pub mod tools;
 
@@ -32,4 +33,5 @@ pub use providers::{
 };
 pub use repo_map::RepoMap;
 pub use session::{Session, SessionManager, SessionRecord, COMPACTED_SUMMARY_PREFIX};
+pub use skills::{Skill, SkillRegistry};
 pub use tools::{ToolOutcome, ToolRegistry};

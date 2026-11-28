@@ -1,8 +1,8 @@
 //! One-shot sub-agents. A `spawn_agent` tool call runs an isolated agent
 //! loop for a self-contained task and returns its final report as the tool
-//! output. Sub-agents cannot spawn further agents, never persist a session
-//! and cannot wait for approvals; their usage is merged into the parent's
-//! session totals.
+//! output; `spawn_agents` runs several concurrently. Sub-agents cannot
+//! spawn further agents, never persist a session and cannot wait for
+//! approvals; their usage is merged into the parent's session totals.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -31,9 +31,34 @@ pub enum SubagentResult {
     Quit,
 }
 
-/// Runs a sub-agent to completion. `events` receives `SubagentStarted` /
-/// `SubagentFinished`; `commands` is the parent's command channel so
-/// Cancel/Quit keep working while the sub-agent runs.
+/// What surfaced from the parent command channel while waiting.
+enum Signal {
+    Cancel,
+    Quit,
+    Other(UserCommand),
+    Closed,
+}
+
+/// Waits for the next parent command. Without a channel (detached parallel
+/// sub-agents) this never resolves; cancellation is handled by the parent
+/// aborting the task.
+async fn next_signal(commands: &mut Option<&mut Receiver<UserCommand>>) -> Signal {
+    let Some(receiver) = commands.as_deref_mut() else {
+        std::future::pending::<()>().await;
+        unreachable!()
+    };
+    match receiver.recv().await {
+        Some(UserCommand::Cancel) => Signal::Cancel,
+        Some(UserCommand::Quit) => Signal::Quit,
+        Some(other) => Signal::Other(other),
+        None => Signal::Closed,
+    }
+}
+
+/// Runs one sub-agent to completion. When `commands` is present the parent's
+/// Cancel/Quit keep working while it runs; otherwise the run is only
+/// stoppable from outside (task abort). Tool activity is bridged to
+/// `events` under the sub-agent's name.
 pub async fn run(
     provider: Arc<dyn LlmProvider>,
     tools: &ToolRegistry,
@@ -41,7 +66,7 @@ pub async fn run(
     name: &str,
     task: &str,
     readonly: bool,
-    commands: &mut Receiver<UserCommand>,
+    mut commands: Option<&mut Receiver<UserCommand>>,
     events: &Sender<AgentEvent>,
     queued: &mut VecDeque<UserCommand>,
 ) -> Result<SubagentResult, AgentError> {
@@ -91,18 +116,18 @@ pub async fn run(
                         }
                     }
                 }
-                command = commands.recv() => {
-                    match command {
-                        Some(UserCommand::Cancel) => {
+                signal = next_signal(&mut commands) => {
+                    match signal {
+                        Signal::Cancel => {
                             ended = Some(SubagentResult::Cancelled);
                             break 'outer;
                         }
-                        Some(UserCommand::Quit) => {
+                        Signal::Quit => {
                             ended = Some(SubagentResult::Quit);
                             break 'outer;
                         }
-                        Some(other) => queued.push_back(other),
-                        None => return Err(AgentError::CommandClosed),
+                        Signal::Other(other) => queued.push_back(other),
+                        Signal::Closed => return Err(AgentError::CommandClosed),
                     }
                 }
             }
@@ -114,20 +139,20 @@ pub async fn run(
         loop {
             tokio::select! {
                 biased;
-                command = commands.recv() => {
-                    match command {
-                        Some(UserCommand::Cancel) => {
+                signal = next_signal(&mut commands) => {
+                    match signal {
+                        Signal::Cancel => {
                             ended = Some(SubagentResult::Cancelled);
                             completed = false;
                             break;
                         }
-                        Some(UserCommand::Quit) => {
+                        Signal::Quit => {
                             ended = Some(SubagentResult::Quit);
                             completed = false;
                             break;
                         }
-                        Some(other) => queued.push_back(other),
-                        None => return Err(AgentError::CommandClosed),
+                        Signal::Other(other) => queued.push_back(other),
+                        Signal::Closed => return Err(AgentError::CommandClosed),
                     }
                 }
                 item = stream.next() => {
@@ -195,6 +220,19 @@ pub async fn run(
         messages.push(ChatMessage::assistant(text, calls.clone()));
         for call in calls {
             let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            // Bridge the call to the UI under the sub-agent's name; the
+            // prefixed id keeps the block keys unique per sub-agent.
+            let bridge_id = format!("{name}:{}", call.id);
+            let bridge_name = format!("[{name}] {}", call.name);
+            emit(
+                events,
+                AgentEvent::ToolCall {
+                    id: bridge_id.clone(),
+                    name: bridge_name.clone(),
+                    arguments: arguments.clone(),
+                },
+            )
+            .await?;
             let tool_outcome = if readonly && call.name == "patch_file" {
                 ToolOutcome {
                     output: "sub-agent is read-only".into(),
@@ -218,6 +256,16 @@ pub async fn run(
                     },
                 }
             };
+            emit(
+                events,
+                AgentEvent::ToolResult {
+                    id: bridge_id,
+                    name: bridge_name,
+                    output: tool_outcome.output.clone(),
+                    is_error: tool_outcome.is_error,
+                },
+            )
+            .await?;
             messages.push(ChatMessage::tool(&call.id, tool_outcome.output));
         }
     }
@@ -244,6 +292,30 @@ pub async fn run(
     )
     .await?;
     Ok(result)
+}
+
+/// Convenience wrapper for parallel batches: no command channel, no queue.
+pub async fn run_detached(
+    provider: Arc<dyn LlmProvider>,
+    tools: ToolRegistry,
+    mode: PermissionMode,
+    name: String,
+    task: String,
+    readonly: bool,
+    events: Sender<AgentEvent>,
+) -> Result<SubagentResult, AgentError> {
+    run(
+        provider,
+        &tools,
+        mode,
+        &name,
+        &task,
+        readonly,
+        None,
+        &events,
+        &mut VecDeque::new(),
+    )
+    .await
 }
 
 fn specs(readonly: bool) -> Vec<ToolSpec> {

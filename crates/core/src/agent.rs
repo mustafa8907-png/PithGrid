@@ -14,6 +14,7 @@ use crate::permissions::{decide, Decision, PermissionMode};
 use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
 use crate::session::{Session, COMPACTED_SUMMARY_PREFIX};
+use crate::skills::SkillRegistry;
 use crate::tools::{ToolOutcome, ToolRegistry};
 
 const COMPACTION_PROMPT: &str = "Summarize the conversation so far for a coding agent. \
@@ -87,6 +88,7 @@ pub enum AgentError {
 pub struct Agent {
     provider: Arc<dyn LlmProvider>,
     tools: ToolRegistry,
+    skills: SkillRegistry,
     config: AgentConfig,
 }
 
@@ -95,10 +97,14 @@ impl Agent {
         provider: Arc<dyn LlmProvider>,
         config: AgentConfig,
     ) -> Result<Self, AgentError> {
-        let tools = ToolRegistry::new(&config.workspace).map_err(AgentError::Config)?;
+        let skills = SkillRegistry::discover(&config.workspace);
+        let tools = ToolRegistry::new(&config.workspace)
+            .map_err(AgentError::Config)?
+            .with_skill_summary(skills.summary());
         Ok(Self {
             provider,
             tools,
+            skills,
             config,
         })
     }
@@ -125,9 +131,11 @@ impl Agent {
         history: Vec<ChatMessage>,
     ) -> Result<(), AgentError> {
         let repo_map = RepoMap::build(&self.config.workspace, self.config.repo_map_tokens);
+        let instructions = self.skills.injected_text().await;
         let system = ChatMessage::system(system_message_with_repo_map(
             &self.config.workspace,
             repo_map.text(),
+            &instructions,
         ));
         let mut messages = vec![system.clone()];
         let mut session = session;
@@ -409,8 +417,7 @@ impl Agent {
                 )
                 .await?;
 
-                let execution = if call.name == "ask_user" {
-                    match self
+                let execution = if call.name == "ask_user" {                    match self
                         .request_answer(&call, &arguments, commands, events)
                         .await?
                     {
@@ -432,6 +439,30 @@ impl Agent {
                             return Ok(TurnOutcome::Quit);
                         }
                     }
+                } else if call.name == "use_skill" {
+                    let name = arguments
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    let outcome = if name.is_empty() {
+                        ToolOutcome {
+                            output: "error: use_skill needs a `name`".into(),
+                            is_error: true,
+                        }
+                    } else {
+                        match self.skills.load(name).await {
+                            Ok(content) => ToolOutcome {
+                                output: content,
+                                is_error: false,
+                            },
+                            Err(error) => ToolOutcome {
+                                output: error,
+                                is_error: true,
+                            },
+                        }
+                    };
+                    ToolExecution::Done(outcome)
                 } else if call.name == "spawn_agent" {
                     match self
                         .run_spawn_agent(&arguments, commands, events, queued)
@@ -446,6 +477,39 @@ impl Agent {
                         }
                         subagent::SubagentResult::Cancelled => ToolExecution::Cancelled,
                         subagent::SubagentResult::Quit => {
+                            record_interrupted_call(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                &call,
+                                &arguments,
+                            )
+                            .await?;
+                            return Ok(TurnOutcome::Quit);
+                        }
+                    }
+                } else if call.name == "spawn_agents" {
+                    match self
+                        .run_spawn_agents_parallel(&arguments, commands, events, queued)
+                        .await?
+                    {
+                        ParallelOutcome::Reports { text, usage } => {
+                            if !usage.is_zero() {
+                                let update = cost_update(usage, self.config.pricing, session_usd);
+                                emit(events, AgentEvent::CostUpdate(update)).await?;
+                            }
+                            ToolExecution::Done(ToolOutcome {
+                                output: text,
+                                is_error: false,
+                            })
+                        }
+                        ParallelOutcome::Rejected(reason) => ToolExecution::Done(ToolOutcome {
+                            output: reason,
+                            is_error: true,
+                        }),
+                        ParallelOutcome::Cancelled => ToolExecution::Cancelled,
+                        ParallelOutcome::Quit => {
                             record_interrupted_call(
                                 messages,
                                 session,
@@ -911,11 +975,132 @@ impl Agent {
             &name,
             task,
             readonly,
-            commands,
+            Some(commands),
             events,
             queued,
         )
         .await
+    }
+
+    /// Runs several sub-agents concurrently for a `spawn_agents` tool call.
+    /// Cancellation aborts the whole batch; reports are merged in task order.
+    async fn run_spawn_agents_parallel(
+        &self,
+        arguments: &Value,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<ParallelOutcome, AgentError> {
+        const MAX_PARALLEL: usize = 4;
+
+        let Some(tasks) = arguments.get("tasks").and_then(Value::as_array) else {
+            return Ok(ParallelOutcome::Rejected(
+                "error: spawn_agents needs a `tasks` array".into(),
+            ));
+        };
+        let mut specs = Vec::new();
+        for value in tasks {
+            let Some(task) = value
+                .get("task")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|task| !task.is_empty())
+            else {
+                return Ok(ParallelOutcome::Rejected(
+                    "error: every entry in `tasks` needs a non-empty `task`".into(),
+                ));
+            };
+            specs.push((
+                value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sub-agent")
+                    .trim()
+                    .to_string(),
+                task.to_string(),
+                value
+                    .get("readonly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            ));
+        }
+        if specs.is_empty() {
+            return Ok(ParallelOutcome::Rejected(
+                "error: `tasks` is empty".into(),
+            ));
+        }
+        if specs.len() > MAX_PARALLEL {
+            return Ok(ParallelOutcome::Rejected(format!(
+                "error: at most {MAX_PARALLEL} sub-agents may run in parallel"
+            )));
+        }
+
+        let mut batch = tokio::task::JoinSet::new();
+        for (index, (name, task, readonly)) in specs.iter().enumerate() {
+            let provider = self.provider.clone();
+            let tools = self.tools.clone();
+            let mode = self.config.mode;
+            let events = events.clone();
+            let name = format!("{name}-{index}");
+            let task = task.clone();
+            let readonly = *readonly;
+            batch.spawn(async move {
+                let result =
+                    subagent::run_detached(provider, tools, mode, name.clone(), task, readonly, events)
+                        .await;
+                (name, result)
+            });
+        }
+
+        let mut merged: Vec<String> = Vec::new();
+        let mut usage = Usage::default();
+        let mut abandoned = 0usize;
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => {
+                            batch.abort_all();
+                            break ParallelOutcome::Cancelled;
+                        }
+                        Some(UserCommand::Quit) => {
+                            batch.abort_all();
+                            break ParallelOutcome::Quit;
+                        }
+                        Some(other) => queued.push_back(other),
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+                finished_task = batch.join_next() => {
+                    match finished_task {
+                        Some(Ok((name, Ok(subagent::SubagentResult::Report { outcome, usage: part })))) => {
+                            usage = usage.merge(part);
+                            merged.push(format!("== {name} ==\n{}", outcome.output));
+                        }
+                        // Aborted or errored tasks simply do not report.
+                        Some(_) => abandoned += 1,
+                        None => {}
+                    }
+                    if batch.is_empty() {
+                        if merged.is_empty() {
+                            break if abandoned > 0 {
+                                ParallelOutcome::Cancelled
+                            } else {
+                                ParallelOutcome::Rejected(
+                                    "error: all sub-agents failed to produce a report".into(),
+                                )
+                            };
+                        }
+                        break ParallelOutcome::Reports {
+                            text: merged.join("\n\n"),
+                            usage,
+                        };
+                    }
+                }
+            }
+        };
+        Ok(outcome)
     }
 
     /// Auto mode: a cheap model call reviews the pending action against the
@@ -1085,6 +1270,14 @@ enum Answer {
 #[derive(Debug)]
 enum ToolExecution {
     Done(ToolOutcome),
+    Cancelled,
+    Quit,
+}
+
+/// How a parallel sub-agent batch ended.
+enum ParallelOutcome {
+    Reports { text: String, usage: Usage },
+    Rejected(String),
     Cancelled,
     Quit,
 }
@@ -2070,6 +2263,56 @@ mod tests {
         ));
         // The read-only sub-agent's edit attempt must not have been applied.
         assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_agents_runs_tasks_in_parallel_and_merges_reports() {
+        let dir = TestDir::new();
+        let subagent_report = || {
+            vec![LlmEvent::Delta("scouted: 3 files".into()), LlmEvent::Done]
+        };
+        let (commands, mut events, task) = spawn_with_provider(
+            Arc::new(ScriptedProvider::new(vec![
+                // Parent: request a parallel batch.
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("p1".into()),
+                        name: Some("spawn_agents".into()),
+                        arguments: Some(
+                            r#"{"tasks":[
+                                {"task":"list root files","name":"alpha"},
+                                {"task":"read the readme","name":"beta"}
+                            ]}"#
+                            .into(),
+                        ),
+                    },
+                    LlmEvent::Done,
+                ],
+                // Both sub-agents reply with their report immediately.
+                subagent_report(),
+                subagent_report(),
+                // Parent continues with the merged reports.
+                vec![LlmEvent::Delta("done".into()), LlmEvent::Done],
+            ])),
+            &dir,
+            PermissionMode::Ask,
+        );
+
+        commands
+            .send(UserCommand::Prompt("scout in parallel".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: false, .. }
+                if output.contains("== alpha-0 ==") && output.contains("== beta-1 ==")
+                    && output.contains("scouted: 3 files")
+        )));
         commands.send(UserCommand::Quit).await.unwrap();
         task.await.unwrap().unwrap();
     }

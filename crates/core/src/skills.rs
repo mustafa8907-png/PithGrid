@@ -1,0 +1,254 @@
+//! Automatic skill discovery. When the workspace contains instruction files
+//! (AGENTS.md, CLAUDE.md, .cursorrules) or skill definitions (SKILL.md under
+//! `skills/`, `.claude/skills/`, `.cursor/rules/`), they are registered as
+//! skills: the three instruction files are also injected into the system
+//! prompt, the rest load on demand through the `use_skill` tool.
+
+use std::path::{Path, PathBuf};
+
+use tokio::fs;
+
+/// Upper bound for a single loaded skill, mirroring the tool output cap.
+const MAX_SKILL_CHARS: usize = 8_000;
+/// Combined cap for injected instruction files (AGENTS.md et al).
+const MAX_INJECTED_CHARS: usize = 8_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Default)]
+pub struct SkillRegistry {
+    skills: Vec<Skill>,
+    /// Instruction files whose content belongs in every request's context.
+    injected: Vec<Skill>,
+}
+
+impl SkillRegistry {
+    /// Scans the workspace once at session start. Best-effort: unreadable
+    /// entries are skipped, never failing the session.
+    pub fn discover(root: &Path) -> Self {
+        let mut registry = Self::default();
+
+        // Instruction files: skill entry plus prompt injection.
+        for (file, name) in [
+            ("AGENTS.md", "agents"),
+            ("CLAUDE.md", "claude"),
+            (".cursorrules", "cursorrules"),
+        ] {
+            let path = root.join(file);
+            if path.is_file() {
+                registry.injected.push(Skill {
+                    name: name.into(),
+                    description: format!("workspace instructions from {file}"),
+                    path,
+                });
+            }
+        }
+
+        // Skill definitions: <dir>/SKILL.md with a frontmatter name and
+        // description when present.
+        for directory in ["skills", ".claude/skills", ".cursor/rules"] {
+            let base = root.join(directory);
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let skill_file = if path.is_dir() {
+                    path.join("SKILL.md")
+                } else if path.extension().is_some_and(|ext| ext == "md") {
+                    // `.cursor/rules/*.mdc`-style loose rule files.
+                    path
+                } else {
+                    continue;
+                };
+                if !skill_file.is_file() {
+                    continue;
+                }
+                let name = match frontmatter_field(&skill_file, "name") {
+                    Some(name) => name,
+                    None => match skill_file
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                    {
+                        Some(name) => name.to_string(),
+                        None => continue,
+                    },
+                };
+                if registry.skill(&name).is_some() {
+                    continue;
+                }
+                let description =
+                    frontmatter_field(&skill_file, "description").unwrap_or_default();
+                registry.skills.push(Skill {
+                    name,
+                    description,
+                    path: skill_file,
+                });
+            }
+        }
+        registry
+    }
+
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
+    }
+
+    pub fn injected(&self) -> &[Skill] {
+        &self.injected
+    }
+
+    fn skill(&self, name: &str) -> Option<&Skill> {
+        self.skills
+            .iter()
+            .find(|skill| skill.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                self.injected
+                    .iter()
+                    .find(|skill| skill.name.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// One-line summary for the `use_skill` tool description.
+    pub fn summary(&self) -> String {
+        self.skills
+            .iter()
+            .chain(self.injected.iter())
+            .map(|skill| {
+                if skill.description.is_empty() {
+                    skill.name.clone()
+                } else {
+                    format!("{} ({})", skill.name, skill.description)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Reads a skill's content, trimmed to the character cap.
+    pub async fn load(&self, name: &str) -> Result<String, String> {
+        let skill = self
+            .skill(name)
+            .ok_or_else(|| format!("unknown skill: {name}; available: {}", self.summary()))?;
+        let content = fs::read_to_string(&skill.path)
+            .await
+            .map_err(|error| format!("{}: {error}", skill.path.display()))?;
+        Ok(truncate_chars(content, MAX_SKILL_CHARS))
+    }
+
+    /// Instruction-file contents for the system prompt, oldest-first order
+    /// (AGENTS.md, CLAUDE.md, .cursorrules) under a shared character cap.
+    pub fn injected_names(&self) -> Vec<String> {
+        self.injected
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect()
+    }
+
+    pub async fn injected_text(&self) -> String {
+        let mut budget = MAX_INJECTED_CHARS;
+        let mut sections = Vec::new();
+        for skill in &self.injected {
+            if budget == 0 {
+                break;
+            }
+            let Ok(content) = fs::read_to_string(&skill.path).await else {
+                continue;
+            };
+            let content = content.trim();
+            if content.is_empty() {
+                continue;
+            }
+            let content = truncate_chars(content.to_string(), budget);
+            budget = budget.saturating_sub(content.chars().count());
+            sections.push(format!("# {} ({})\n{}", skill.name, skill.description, content));
+        }
+        sections.join("\n\n")
+    }
+}
+
+/// Extracts `name:` / `description:` from a leading YAML frontmatter block
+/// without a YAML dependency; values may be quoted.
+fn frontmatter_field(path: &Path, field: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let rest = content.strip_prefix("---")?;
+    let mut value = None;
+    for line in rest.lines() {
+        if line.trim() == "---" {
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(stripped) = trimmed
+            .strip_prefix(field)
+            .and_then(|rest| rest.strip_prefix(':'))
+        {
+            let stripped = stripped.trim().trim_matches('"').trim_matches('\'');
+            value = Some(stripped.to_string());
+        }
+    }
+    value.filter(|value| !value.is_empty())
+}
+
+fn truncate_chars(mut text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let cut = text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    text.truncate(cut);
+    text.push_str("\n[truncated]");
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discovers_instruction_files_and_skills() {
+        let dir = std::env::temp_dir().join(format!(
+            "pithgrid-skills-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("skills/scout")).await.unwrap();
+        fs::create_dir_all(dir.join(".claude/skills/audit")).await.unwrap();
+        fs::write(dir.join("AGENTS.md"), "always run cargo fmt").await.unwrap();
+        fs::write(
+            dir.join("skills/scout/SKILL.md"),
+            "---\nname: scout\ndescription: explore the repo\n---\nRead the repo map first.",
+        )
+        .await
+        .unwrap();
+        fs::write(dir.join(".claude/skills/audit/SKILL.md"), "# Audit\ncheck deps").await.unwrap();
+
+        let registry = SkillRegistry::discover(&dir);
+        let names: Vec<&str> = registry
+            .skills()
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["scout", "audit"]);
+        assert_eq!(registry.injected_names(), vec!["agents"]);
+
+        let scout = registry.load("scout").await.unwrap();
+        assert!(scout.contains("Read the repo map first."));
+        assert!(registry.load("nope").await.is_err());
+
+        let injected = registry.injected_text().await;
+        assert!(injected.contains("always run cargo fmt"));
+
+        fs::remove_dir_all(&dir).await.unwrap();
+    }
+}

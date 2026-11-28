@@ -40,6 +40,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/about", "Show version and workspace information"),
     ("/new", "Start a fresh session"),
     ("/sessions", "Resume a saved session"),
+    ("/skills", "List discovered workspace skills"),
     ("/compact", "Compact the conversation"),
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),

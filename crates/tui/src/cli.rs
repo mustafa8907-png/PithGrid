@@ -4,7 +4,7 @@ use crossterm::event::{Event, EventStream, KeyEventKind, MouseButton, MouseEvent
 use futures_util::StreamExt;
 use pithgrid_core::{
     Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing, RepoMap,
-    Session, SessionManager, ThinkingEffort, UnconfiguredProvider, UserCommand,
+    Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider, UserCommand,
 };
 use ratatui::{backend::CrosstermBackend, Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
@@ -207,6 +207,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.push_notice(session_notice);
     if let Some(notice) = connection_notice {
         app.push_notice(notice);
+    }
+    let discovered = SkillRegistry::discover(&runtime.workspace);
+    let skill_count = discovered.skills().len() + discovered.injected().len();
+    if skill_count > 0 {
+        app.push_notice(format!(
+            "{skill_count} workspace skill{} found: {}; /skills lists them",
+            if skill_count == 1 { "" } else { "s" },
+            discovered.summary()
+        ));
     }
     app.push_notice("PithGrid ready. Type / for commands, ? for shortcuts.");
     app.context_window = env_usize("PITHGRID_CONTEXT_WINDOW", app.context_window)?;
@@ -466,6 +475,26 @@ async fn submit_command(
                 .collect();
             ids.reverse();
             app.open_sessions(ids);
+        }
+        "/skills" => {
+            let registry = SkillRegistry::discover(&runtime.workspace);
+            let total = registry.skills().len() + registry.injected().len();
+            if total == 0 {
+                app.push_notice(
+                    "no workspace skills found; put SKILL.md under skills/, .claude/skills/ \
+                     or .cursor/rules/, or an AGENTS.md in the workspace root",
+                );
+            } else {
+                for skill in registry.injected() {
+                    app.push_notice(format!(
+                        "skill {} — {} (injected into the system prompt)",
+                        skill.name, skill.description
+                    ));
+                }
+                for skill in registry.skills() {
+                    app.push_notice(format!("skill {} — {}", skill.name, skill.description));
+                }
+            }
         }
         "/new" => {
             new_session(app, runtime).await?;

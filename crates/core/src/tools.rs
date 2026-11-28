@@ -79,6 +79,8 @@ pub struct ToolRegistry {
     root: PathBuf,
     max_output_chars: usize,
     exec_timeout: Duration,
+    /// When skills were discovered, their summary powers the `use_skill` spec.
+    skills_summary: Option<String>,
 }
 
 impl ToolRegistry {
@@ -92,17 +94,42 @@ impl ToolRegistry {
             root,
             max_output_chars: MAX_OUTPUT_CHARS,
             exec_timeout: EXEC_TIMEOUT,
+            skills_summary: None,
         })
+    }
+
+    /// Attaches the discovered skill summary so `specs()` exposes the
+    /// `use_skill` contract.
+    pub fn with_skill_summary(mut self, summary: impl Into<String>) -> Self {
+        let summary = summary.into();
+        self.skills_summary = (!summary.is_empty()).then_some(summary);
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Three compact schemas: every extra description costs tokens on
-    /// every model request, so contracts live in the one-line docs.
+    /// Compact schemas: every extra description costs tokens on every model
+    /// request, so contracts live in the one-line docs. Includes the
+    /// `use_skill` contract when a skill summary was attached.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        Self::specs_for(&["read_lines", "patch_file", "exec", "ask_user"])
+        let mut specs = Self::all_specs();
+        if let Some(summary) = &self.skills_summary {
+            specs.push(ToolSpec {
+                name: "use_skill".into(),
+                description: format!(
+                    "Load a workspace skill's full instructions. Available: {summary}"
+                ),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "name": { "type": "string" } },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+            });
+        }
+        specs
     }
 
     /// Tool contracts restricted to the given names, for sub-agents and
@@ -188,6 +215,32 @@ cannot ask questions and its final report is returned here."
                     "additionalProperties": false
                 }),
             },
+            ToolSpec {
+                name: "spawn_agents".into(),
+                description: "Run 2-4 isolated sub-agents in parallel on independent tasks; \
+their labeled reports are returned together."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "task": { "type": "string" },
+                                    "name": { "type": "string" },
+                                    "readonly": { "type": "boolean" }
+                                },
+                                "required": ["task"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["tasks"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -209,6 +262,7 @@ cannot ask questions and its final report is returned here."
             // Routed by the agent loop to the client; reaching this means the
             // routing was skipped.
             "ask_user" => Err("ask_user is answered by the client, not executed".into()),
+            "use_skill" => Err("use_skill is resolved by the agent loop".into()),
             other => Err(format!("unknown tool: {other}")),
         };
 
