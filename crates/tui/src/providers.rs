@@ -131,27 +131,57 @@ impl Connection {
         })
     }
 
-    pub fn load(workspace: &Path) -> Option<Self> {
-        let path = workspace.join(".pithgrid/provider.json");
+    /// Loads the global provider settings, migrating a legacy per-workspace
+    /// `.pithgrid/provider.json` into the global tree on first sight.
+    pub fn load_global(workspace: &Path) -> Option<Self> {
+        if let Some(connection) = Self::load_file(&pithgrid_core::paths::provider_path()) {
+            return Some(connection);
+        }
+        let legacy = Self::load_file(&pithgrid_core::paths::legacy_provider_path(workspace))?;
+        // Copy forward so later launches (and other workspaces) see it too.
+        let _ = legacy.save_global();
+        Some(legacy)
+    }
+
+    /// Saves to the global provider settings file.
+    pub fn save_global(&self) -> Result<(), String> {
+        self.save_to(&pithgrid_core::paths::provider_path())
+    }
+
+    fn load_file(path: &Path) -> Option<Self> {
         let json = fs::read_to_string(path).ok()?;
         serde_json::from_str(&json).ok()
     }
 
+    /// Legacy per-workspace layout; kept for tests and manual inspection.
+    #[cfg(test)]
+    pub fn load(workspace: &Path) -> Option<Self> {
+        Self::load_file(&workspace.join(".pithgrid/provider.json"))
+    }
+
+    /// Legacy per-workspace layout; kept for tests and manual inspection.
+    #[cfg(test)]
     pub fn save(&self, workspace: &Path) -> Result<(), String> {
         let directory = workspace.join(".pithgrid");
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        let path = directory.join("provider.json");
+        self.save_to(&directory.join("provider.json"))
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
         let payload = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let mut file = options.open(&path).map_err(|error| error.to_string())?;
+        let mut file = options.open(path).map_err(|error| error.to_string())?;
         file.write_all(&payload)
             .map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -414,6 +444,37 @@ mod tests {
         assert_eq!(connection.models_url(), "http://localhost:11434/v1/models");
         let connection = local_connection("http://localhost:11434/v1/chat/completions");
         assert_eq!(connection.models_url(), "http://localhost:11434/v1/models");
+    }
+
+    #[test]
+    fn global_load_migrates_legacy_provider_json() {
+        let workspace = std::env::temp_dir().join(format!(
+            "pithgrid-provider-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let connection = Connection {
+            kind: ProviderKind::OpenAiCompat,
+            name: "Local".into(),
+            api_key: "legacy-key".into(),
+            base_url: "http://localhost:11434/v1".into(),
+            model: "local-model".into(),
+            thinking_effort: Some(ThinkingEffort::High),
+        };
+        connection.save(&workspace).unwrap();
+
+        let global_root = workspace.join("global-data");
+        std::env::set_var("PITHGRID_HOME", &global_root);
+        let loaded = Connection::load_global(&workspace);
+        std::env::remove_var("PITHGRID_HOME");
+
+        assert_eq!(loaded, Some(connection));
+        assert!(global_root.join("provider.json").exists());
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]

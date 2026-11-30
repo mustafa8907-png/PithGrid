@@ -49,6 +49,11 @@ impl Session {
     pub fn append(&self, record: &SessionRecord) -> io::Result<()> {
         let line = serde_json::to_string(record)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        // Created lazily here, not by `create()`: a session only materialises
+        // once something is actually recorded in it.
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -128,45 +133,58 @@ impl Session {
     }
 }
 
-/// A lightweight session row for pickers: stable id plus the model-written
-/// title when one has been generated.
+/// A lightweight session row for pickers: stable id, the model-written title
+/// when one has been generated, and the number of recorded messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
     pub title: Option<String>,
+    pub messages: usize,
 }
 
-/// Owns the `.pithgrid/sessions` directory and session naming.
+/// Owns the session directory and session naming.
 #[derive(Debug, Clone)]
 pub struct SessionManager {
     dir: PathBuf,
+    /// Old per-workspace directory merged into listings so sessions recorded
+    /// before the move to the global data tree stay resumable.
+    legacy_dir: Option<PathBuf>,
 }
 
 impl SessionManager {
-    /// Uses `<workspace>/.pithgrid/sessions`.
+    /// Uses `<workspace>/.pithgrid/sessions` (legacy layout, also used by tests).
     pub fn new(workspace: impl AsRef<Path>) -> Self {
         Self::from_dir(workspace.as_ref().join(".pithgrid").join("sessions"))
     }
 
+    /// Uses the universal data tree: `<data>/sessions/<workspace-hash>` with the
+    /// legacy `<workspace>/.pithgrid/sessions` merged into listings.
+    pub fn for_workspace(workspace: impl AsRef<Path>) -> Self {
+        let workspace = workspace.as_ref();
+        Self {
+            dir: crate::paths::workspace_sessions_dir(workspace),
+            legacy_dir: Some(crate::paths::legacy_sessions_dir(workspace)),
+        }
+    }
+
     pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            legacy_dir: None,
+        }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    pub fn create(&self) -> io::Result<Session> {
-        fs::create_dir_all(&self.dir)?;
+    /// Names a new session without touching the filesystem. The transcript
+    /// file is only created by the first `append`, so `/new` does not leave
+    /// empty session files behind when nothing is ever asked.
+    pub fn create(&self) -> Session {
         let id = next_session_id();
         let path = self.dir.join(format!("{id}.jsonl"));
-        // Create eagerly so two sessions created in the same millisecond still
-        // get distinct files (the counter is part of the id).
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        Ok(Session { id, path })
+        Session { id, path }
     }
 
     pub fn latest(&self) -> io::Result<Option<Session>> {
@@ -174,7 +192,22 @@ impl SessionManager {
     }
 
     pub fn list(&self) -> io::Result<Vec<Session>> {
-        let entries = match fs::read_dir(&self.dir) {
+        let mut sessions = Self::list_dir(&self.dir)?;
+        if let Some(legacy) = &self.legacy_dir {
+            let mut seen: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+            for session in Self::list_dir(legacy)? {
+                if !seen.contains(&session.id) {
+                    seen.push(session.id.clone());
+                    sessions.push(session);
+                }
+            }
+            sessions.sort_by_key(|session| session.id.clone());
+        }
+        Ok(sessions)
+    }
+
+    fn list_dir(dir: &Path) -> io::Result<Vec<Session>> {
+        let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
@@ -211,13 +244,22 @@ impl SessionManager {
         Ok(Some((session, messages)))
     }
 
-    /// Lists sessions with their model-written titles for a picker.
+    /// Lists sessions with their model-written titles for a picker, newest last.
     pub fn summaries(&self) -> io::Result<Vec<SessionSummary>> {
         Ok(self
             .list()?
             .into_iter()
             .map(|session| SessionSummary {
                 title: session.title().ok().flatten(),
+                messages: session
+                    .records()
+                    .map(|records| {
+                        records
+                            .iter()
+                            .filter(|record| matches!(record, SessionRecord::Message { .. }))
+                            .count()
+                    })
+                    .unwrap_or(0),
                 id: session.id,
             })
             .collect())
@@ -275,7 +317,7 @@ mod tests {
     fn appends_and_replays_messages() {
         let dir = TestDir::new();
         let manager = SessionManager::new(&dir.0);
-        let session = manager.create().unwrap();
+        let session = manager.create();
         let user = ChatMessage::user("hello");
         let assistant = ChatMessage::assistant(
             "reading",
@@ -302,7 +344,7 @@ mod tests {
     fn compaction_resets_replayed_context() {
         let dir = TestDir::new();
         let manager = SessionManager::new(&dir.0);
-        let session = manager.create().unwrap();
+        let session = manager.create();
         session
             .append_message(&ChatMessage::system("system"))
             .unwrap();
@@ -329,7 +371,7 @@ mod tests {
     fn title_is_persisted_and_excluded_from_messages() {
         let dir = TestDir::new();
         let manager = SessionManager::new(&dir.0);
-        let session = manager.create().unwrap();
+        let session = manager.create();
         session
             .append_message(&ChatMessage::user("fix parser"))
             .unwrap();
@@ -352,8 +394,10 @@ mod tests {
     fn latest_returns_newest_session() {
         let dir = TestDir::new();
         let manager = SessionManager::new(&dir.0);
-        let first = manager.create().unwrap();
-        let second = manager.create().unwrap();
+        let first = manager.create();
+        first.append_message(&ChatMessage::user("first")).unwrap();
+        let second = manager.create();
+        second.append_message(&ChatMessage::user("second")).unwrap();
         assert_ne!(first.id(), second.id());
         let latest = manager.latest().unwrap().unwrap();
         assert_eq!(latest.id(), second.id());
@@ -364,12 +408,46 @@ mod tests {
     fn list_returns_sessions_in_chronological_order() {
         let dir = TestDir::new();
         let manager = SessionManager::new(&dir.0);
-        let first = manager.create().unwrap();
-        let second = manager.create().unwrap();
+        let first = manager.create();
+        first.append_message(&ChatMessage::user("first")).unwrap();
+        let second = manager.create();
+        second.append_message(&ChatMessage::user("second")).unwrap();
         let sessions = manager.list().unwrap();
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].id(), first.id());
         assert_eq!(sessions[1].id(), second.id());
+    }
+
+    /// `/new` names a session but nothing is written until a record lands.
+    #[test]
+    fn create_is_lazy_and_append_materialises_the_file() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create();
+        assert!(!session.path().exists());
+        assert!(manager.list().unwrap().is_empty());
+        session.append_message(&ChatMessage::user("hello")).unwrap();
+        assert!(session.path().exists());
+        assert_eq!(manager.list().unwrap().len(), 1);
+    }
+
+    /// Sessions recorded in the legacy per-workspace layout stay listable.
+    #[test]
+    fn legacy_sessions_are_merged_into_listings() {
+        let dir = TestDir::new();
+        let legacy = dir.0.join(".pithgrid").join("sessions");
+        let old = SessionManager::from_dir(&legacy).create();
+        old.append_message(&ChatMessage::user("old")).unwrap();
+        let manager = SessionManager {
+            dir: dir.0.join("global").join("sessions"),
+            legacy_dir: Some(legacy),
+        };
+        let fresh = manager.create();
+        fresh.append_message(&ChatMessage::user("new")).unwrap();
+        let sessions = manager.list().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id(), old.id());
+        assert_eq!(sessions[1].id(), fresh.id());
     }
 
     #[test]

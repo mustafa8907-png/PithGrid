@@ -15,6 +15,13 @@ use tokio::{
 use crate::llm::{ToolCall, ToolSpec};
 
 const MAX_READ_LINES: usize = 400;
+const DEFAULT_READ_WINDOW: usize = 200;
+/// Line-numbered read output is capped here (below the generic 8 000-char
+/// tool cap) so the header can still name the next range to request.
+const READ_OUTPUT_CHAR_BUDGET: usize = 6_000;
+/// End marker printed by the persistent shell after each command; the rest
+/// of the line is the command's exit code.
+const SHELL_SENTINEL: &str = "__PITHGRID_DONE_";
 const MAX_OUTPUT_CHARS: usize = 8_000;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -58,14 +65,42 @@ impl Drop for ManagedChild {
     }
 }
 
-async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
+/// Reads a pipe to the end, appending to `buffer` and forwarding every chunk
+/// to `progress` while it runs (live output for the UI).
+async fn drain_pipe(
+    pipe: Option<impl AsyncRead + Unpin>,
+    progress: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Vec<u8> {
     let mut buffer = Vec::new();
-    if let Some(mut pipe) = pipe {
-        if pipe.read_to_end(&mut buffer).await.is_err() {
-            return buffer;
+    let Some(mut pipe) = pipe else {
+        return buffer;
+    };
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                if let Some(sender) = progress {
+                    if buffer.len() <= MAX_OUTPUT_CHARS {
+                        let text = String::from_utf8_lossy(&chunk[..n]).to_string();
+                        let _ = sender.send(text);
+                    }
+                }
+            }
         }
     }
     buffer
+}
+
+/// A long-lived shell behind `exec` calls with `persistent: true`. Dropping
+/// it kills the whole process tree.
+struct ShellSession {
+    /// Kept only for its Drop: it kills the shell process tree.
+    #[allow(dead_code)]
+    child: ManagedChild,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,13 +109,29 @@ pub struct ToolOutcome {
     pub is_error: bool,
 }
 
-#[derive(Debug, Clone)]
+// Not Clone/Debug: the registry owns the persistent shell session.
 pub struct ToolRegistry {
     root: PathBuf,
     max_output_chars: usize,
     exec_timeout: Duration,
     /// When skills were discovered, their summary powers the `use_skill` spec.
     skills_summary: Option<String>,
+    /// Long-lived shell for `exec` calls with `persistent: true`; its working
+    /// directory and exported variables survive between calls. Shared by
+    /// clones (sub-agents) so their persistent commands stay serialized.
+    shell: std::sync::Arc<tokio::sync::Mutex<Option<ShellSession>>>,
+}
+
+impl Clone for ToolRegistry {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            max_output_chars: self.max_output_chars,
+            exec_timeout: self.exec_timeout,
+            skills_summary: self.skills_summary.clone(),
+            shell: std::sync::Arc::clone(&self.shell),
+        }
+    }
 }
 
 impl ToolRegistry {
@@ -95,6 +146,7 @@ impl ToolRegistry {
             max_output_chars: MAX_OUTPUT_CHARS,
             exec_timeout: EXEC_TIMEOUT,
             skills_summary: None,
+            shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -144,16 +196,22 @@ impl ToolRegistry {
     fn all_specs() -> Vec<ToolSpec> {
         vec![
             ToolSpec {
-                name: "read_lines".into(),
-                description: "Read a 1-based inclusive line range (max 400 lines).".into(),
+                name: "read".into(),
+                description: "Read part of a text file by 1-based line range; every output \
+line is prefixed 'NNN | ' with its true file line number and the first line is a header \
+'path · lines A-B of T'. Args: path; start (default 1); end (inclusive, default start+199); \
+include_comment (default false — comment lines are hidden to save tokens). \
+Max 400 lines per call; truncated output names the next range."
+                    .into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "start": { "type": "integer" },
-                        "end": { "type": "integer" }
+                        "end": { "type": "integer" },
+                        "include_comment": { "type": "boolean" }
                     },
-                    "required": ["path", "start", "end"],
+                    "required": ["path"],
                     "additionalProperties": false
                 }),
             },
@@ -173,10 +231,17 @@ impl ToolRegistry {
             },
             ToolSpec {
                 name: "exec".into(),
-                description: "Run a shell command in the workspace; output is capped.".into(),
+                description: "Run a shell command in the workspace; output is capped. Args: \
+cmd; timeout (seconds, 1-120, default 30); persistent (default false — run in a long-lived \
+shell whose working directory and exported variables survive between calls)."
+                    .into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "cmd": { "type": "string" } },
+                    "properties": {
+                        "cmd": { "type": "string" },
+                        "timeout": { "type": "integer" },
+                        "persistent": { "type": "boolean" }
+                    },
                     "required": ["cmd"],
                     "additionalProperties": false
                 }),
@@ -245,6 +310,25 @@ their labeled reports are returned together."
     }
 
     pub async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+        self.dispatch(call, None).await
+    }
+
+    /// Like `execute`, but streams incremental `exec` output chunks through
+    /// `progress` while the command runs (used by the agent loop to feed the
+    /// UI live). Other tools ignore the channel.
+    pub async fn execute_with_progress(
+        &self,
+        call: &ToolCall,
+        progress: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> ToolOutcome {
+        self.dispatch(call, Some(&progress)).await
+    }
+
+    async fn dispatch(
+        &self,
+        call: &ToolCall,
+        progress: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> ToolOutcome {
         let arguments: Value = match serde_json::from_str(&call.arguments) {
             Ok(value) => value,
             Err(error) => {
@@ -256,9 +340,11 @@ their labeled reports are returned together."
         };
 
         let result = match call.name.as_str() {
-            "read_lines" => self.read_lines(&arguments).await,
+            // `read_lines` is kept as an alias so resumed sessions replaying
+            // older transcripts still execute those calls.
+            "read" | "read_lines" => self.read(&arguments).await,
             "patch_file" => self.patch_file(&arguments).await,
-            "exec" => self.exec(&arguments).await,
+            "exec" => self.exec(&arguments, progress).await,
             // Routed by the agent loop to the client; reaching this means the
             // routing was skipped.
             "ask_user" => Err("ask_user is answered by the client, not executed".into()),
@@ -278,15 +364,20 @@ their labeled reports are returned together."
         }
     }
 
-    async fn read_lines(&self, arguments: &Value) -> Result<String, String> {
+    async fn read(&self, arguments: &Value) -> Result<String, String> {
         let raw_path = required_str(arguments, "path")?;
-        let start = required_usize(arguments, "start")?;
-        let end = required_usize(arguments, "end")?;
+        let start = arguments
+            .get("start")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(1);
+        let mut end = arguments
+            .get("end")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(start + DEFAULT_READ_WINDOW - 1);
         if start == 0 || end < start {
             return Err("start must be >= 1 and end >= start".into());
-        }
-        if end - start + 1 > MAX_READ_LINES {
-            return Err(format!("range too large (max {MAX_READ_LINES} lines)"));
         }
 
         let path = self.resolve(raw_path).await?;
@@ -294,12 +385,88 @@ their labeled reports are returned together."
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
         let lines: Vec<&str> = content.lines().collect();
-        let first = start - 1;
-        if first >= lines.len() {
-            return Ok(String::new());
+        let total = lines.len();
+        if start > total {
+            return Err(format!(
+                "start line {start} is beyond EOF ({raw_path} has {total} lines)"
+            ));
         }
-        let last = end.min(lines.len());
-        Ok(lines[first..last].join("\n"))
+
+        // Comment lines are hidden by default: docs and licenses dominate
+        // many ranges while rarely changing what the model needs to know.
+        let include_comment = arguments
+            .get("include_comment")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let syntax = comment_syntax(raw_path);
+        let mut filtered = 0usize;
+
+        let mut truncated = false;
+        if end > total {
+            end = total;
+        }
+        if end - start + 1 > MAX_READ_LINES {
+            end = start + MAX_READ_LINES - 1;
+            truncated = true;
+        }
+
+        let width = end.to_string().len();
+        let mut rows: Vec<String> = Vec::new();
+        let mut emitted = 0usize;
+        if include_comment {
+            for (offset, line) in lines[start - 1..end].iter().enumerate() {
+                let row = format!("{:>width$} | {line}", start + offset, width = width);
+                if body_chars(&rows) + row.len() > READ_OUTPUT_CHAR_BUDGET && !rows.is_empty() {
+                    truncated = true;
+                    break;
+                }
+                rows.push(row);
+                emitted += 1;
+            }
+        } else {
+            // Block-comment state must be tracked from the file start so a
+            // range that opens inside a comment is filtered correctly.
+            let mut in_block = false;
+            for line in &lines[..start - 1] {
+                advance_block_state(line, syntax, &mut in_block);
+            }
+            for (offset, line) in lines[start - 1..end].iter().enumerate() {
+                if is_comment_line(line, syntax, &mut in_block) {
+                    filtered += 1;
+                    continue;
+                }
+                let row = format!("{:>width$} | {line}", start + offset, width = width);
+                if body_chars(&rows) + row.len() > READ_OUTPUT_CHAR_BUDGET && !rows.is_empty() {
+                    truncated = true;
+                    break;
+                }
+                rows.push(row);
+                emitted += 1;
+            }
+        }
+        let end = if emitted > 0 {
+            start + emitted - 1
+        } else {
+            end
+        };
+
+        let mut output = format!("{raw_path} · lines {start}-{end} of {total}");
+        if filtered > 0 {
+            output.push_str(&format!(
+                " ({filtered} comment lines hidden; include_comment: true to show)"
+            ));
+        }
+        if truncated {
+            output.push_str(&format!(
+                "\n(truncated; next: read {raw_path} start {})",
+                start + emitted
+            ));
+        }
+        if !rows.is_empty() {
+            output.push('\n');
+            output.push_str(&rows.join("\n"));
+        }
+        Ok(output)
     }
 
     async fn patch_file(&self, arguments: &Value) -> Result<String, String> {
@@ -327,10 +494,34 @@ their labeled reports are returned together."
         Ok("ok".into())
     }
 
-    async fn exec(&self, arguments: &Value) -> Result<String, String> {
+    /// Per-call timeout: `timeout` argument (seconds) clamped to 1-120,
+    /// falling back to the registry default.
+    fn exec_duration(&self, arguments: &Value) -> Result<Duration, String> {
+        match arguments.get("timeout").and_then(Value::as_u64) {
+            Some(seconds) => {
+                if !(1..=120).contains(&seconds) {
+                    return Err("timeout must be between 1 and 120 seconds".into());
+                }
+                Ok(Duration::from_secs(seconds))
+            }
+            None => Ok(self.exec_timeout),
+        }
+    }
+
+    async fn exec(
+        &self,
+        arguments: &Value,
+        progress: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<String, String> {
         let cmd = required_str(arguments, "cmd")?;
         if cmd.trim().is_empty() {
             return Err("cmd must not be empty".into());
+        }
+        let duration = self.exec_duration(arguments)?;
+
+        #[cfg(unix)]
+        if arguments.get("persistent").and_then(Value::as_bool).unwrap_or(false) {
+            return self.exec_persistent(cmd, duration, progress).await;
         }
 
         #[cfg(windows)]
@@ -363,14 +554,14 @@ their labeled reports are returned together."
         let stderr = child.inner.stderr.take();
         let wait = async {
             let (stdout, stderr, status) = tokio::join!(
-                read_pipe(stdout),
-                read_pipe(stderr),
+                drain_pipe(stdout, progress),
+                drain_pipe(stderr, progress),
                 child.inner.wait()
             );
             (stdout, stderr, status)
         };
 
-        let output = match timeout(self.exec_timeout, wait).await {
+        let output = match timeout(duration, wait).await {
             Ok(output) => output,
             Err(_) => {
                 #[cfg(unix)]
@@ -384,7 +575,7 @@ their labeled reports are returned together."
                 child.kill_tree();
                 return Err(format!(
                     "exec timed out after {}s",
-                    self.exec_timeout.as_secs()
+                    duration.as_secs()
                 ));
             }
         };
@@ -416,6 +607,145 @@ their labeled reports are returned together."
         }
     }
 
+    /// Runs `cmd` in the persistent shell session, spawning the session on
+    /// first use. The working directory and exported variables persist; the
+    /// session is discarded (and killed) on timeout, exit or error so the
+    /// next call starts clean.
+    #[cfg(unix)]
+    async fn exec_persistent(
+        &self,
+        cmd: &str,
+        duration: Duration,
+        progress: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<String, String> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut guard = self.shell.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.spawn_shell().await?);
+        }
+        let session = guard.as_mut().expect("shell session was just spawned");
+        let write_result = session
+            .stdin
+            .write_all(format!("{cmd}\necho {SHELL_SENTINEL}$?\n").as_bytes())
+            .await;
+        if write_result.is_err() {
+            *guard = None;
+            return Err("persistent shell is not accepting commands".into());
+        }
+        session
+            .stdin
+            .flush()
+            .await
+            .map_err(|error| format!("persistent shell flush failed: {error}"))?;
+
+        let deadline = tokio::time::Instant::now() + duration;
+        let mut output = String::new();
+        let mut forwarded = 0usize;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    *guard = None; // kills the shell on drop
+                    return Err(format!(
+                        "exec timed out after {}s",
+                        duration.as_secs()
+                    ));
+                }
+                line = async {
+                    let mut buffer = String::new();
+                    match tokio::io::AsyncBufReadExt::read_line(
+                        &mut session.stdout,
+                        &mut buffer,
+                    )
+                    .await
+                    {
+                        Ok(0) => Ok(None),
+                        Ok(_) => Ok(Some(buffer)),
+                        Err(error) => Err(error),
+                    }
+                } => {
+                    match line {
+                        Ok(Some(line)) => {
+                            let line = line.trim_end_matches('\n').to_string();
+                            if let Some(code) = line.strip_prefix(SHELL_SENTINEL) {
+                                let code: i64 = code
+                                    .trim()
+                                    .parse()
+                                    .map_err(|_| "persistent shell lost its exit code".to_string())?;
+                                return if code == 0 {
+                                    if output.is_empty() {
+                                        Ok("ok".into())
+                                    } else {
+                                        Ok(output)
+                                    }
+                                } else {
+                                    Err(format!("exit {code}\n{output}"))
+                                };
+                            }
+                            output.push_str(&line);
+                            output.push('\n');
+                            if let Some(sender) = progress {
+                                if forwarded < MAX_OUTPUT_CHARS {
+                                    forwarded += line.len();
+                                    let _ = sender.send(line + "\n");
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            *guard = None;
+                            return Err("persistent shell exited unexpectedly".into());
+                        }
+                        Err(error) => {
+                            *guard = None;
+                            return Err(format!("persistent shell: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spawns the long-lived shell with stderr merged into stdout, so
+    /// nothing blocks on an unread stderr pipe between calls.
+    #[cfg(unix)]
+    async fn spawn_shell(&self) -> Result<ShellSession, String> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut command = Command::new("sh");
+        #[cfg(unix)]
+        command.process_group(0);
+        command
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("spawn failed: {error}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "shell has no stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "shell has no stdout".to_string())?;
+        stdin
+            .write_all(b"exec 2>&1\n")
+            .await
+            .map_err(|error| format!("shell setup failed: {error}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|error| format!("shell setup failed: {error}"))?;
+        Ok(ShellSession {
+            child: ManagedChild::new(child),
+            stdin,
+            stdout: tokio::io::BufReader::new(stdout),
+        })
+    }
+
     async fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = Path::new(raw);
         let candidate = if candidate.is_absolute() {
@@ -440,12 +770,79 @@ fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("missing string argument: {key}"))
 }
 
-fn required_usize(arguments: &Value, key: &str) -> Result<usize, String> {
-    arguments
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| format!("missing integer argument: {key}"))
+/// Approximate size of the joined read output rows, in bytes.
+fn body_chars(rows: &[String]) -> usize {
+    rows.iter().map(|row| row.len() + 1).sum()
+}
+
+/// Comment syntax for a file, chosen by extension. Unknown extensions fall
+/// back to `//` lines and `/* */` blocks only, so `#`-prefixed lines that
+/// are not comments (Rust attributes, C preprocessor, Markdown headings,
+/// CSS ids) are never dropped by mistake.
+fn comment_syntax(path: &str) -> (&'static [&'static str], Option<(&'static str, &'static str)>) {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "py" | "rb" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml" | "ini" | "conf" | "r"
+        | "pl" => (&["#"], None),
+        "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "hh" | "js" | "jsx" | "ts" | "tsx" | "go"
+        | "java" | "kt" | "kts" | "swift" | "scala" | "dart" | "php" | "css" | "scss" | "less"
+        | "jsonc" => (&["//"], Some(("/*", "*/"))),
+        "sql" | "lua" | "hs" | "elm" => (&["--"], None),
+        "html" | "htm" | "xml" | "vue" | "svelte" | "md" | "markdown" => {
+            (&[], Some(("<!--", "-->")))
+        }
+        _ => (&["//"], Some(("/*", "*/"))),
+    }
+}
+
+/// Whether one line is a comment, updating the block-comment state in place.
+fn is_comment_line(
+    line: &str,
+    syntax: (&[&str], Option<(&str, &str)>),
+    in_block: &mut bool,
+) -> bool {
+    let trimmed = line.trim_start();
+    if *in_block {
+        if let Some((_, close)) = syntax.1 {
+            if trimmed.contains(close) {
+                *in_block = false;
+            }
+        }
+        return true;
+    }
+    if let Some((open, close)) = syntax.1 {
+        if trimmed.starts_with(open) {
+            if !trimmed.ends_with(close) {
+                *in_block = true;
+            }
+            return true;
+        }
+    }
+    syntax.0.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Block-state update for lines scanned before the requested range.
+fn advance_block_state(
+    line: &str,
+    syntax: (&[&str], Option<(&str, &str)>),
+    in_block: &mut bool,
+) {
+    let trimmed = line.trim_start();
+    if *in_block {
+        if let Some((_, close)) = syntax.1 {
+            if trimmed.contains(close) {
+                *in_block = false;
+            }
+        }
+    } else if let Some((open, close)) = syntax.1 {
+        if trimmed.starts_with(open) && !trimmed.ends_with(close) {
+            *in_block = true;
+        }
+    }
 }
 
 fn truncate_chars(mut text: String, max_chars: usize) -> String {
@@ -511,18 +908,236 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_inclusive_range() {
+    async fn reads_inclusive_range_with_true_line_numbers() {
         let dir = TestDir::new();
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
         let tools = ToolRegistry::new(dir.path()).unwrap();
         let outcome = tools
             .execute(&call(
-                "read_lines",
+                "read",
                 json!({ "path": "a.txt", "start": 2, "end": 3 }),
             ))
             .await;
         assert!(!outcome.is_error);
-        assert_eq!(outcome.output, "two\nthree");
+        assert_eq!(
+            outcome.output,
+            "a.txt · lines 2-3 of 3\n2 | two\n3 | three"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_defaults_to_a_window_from_start() {
+        let dir = TestDir::new();
+        let content: String = (1..=500).map(|line| format!("{line}\n")).collect();
+        std::fs::write(dir.path().join("a.txt"), content).unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call("read", json!({ "path": "a.txt", "start": 398 })))
+            .await;
+        assert!(!outcome.is_error);
+        let lines: Vec<&str> = outcome.output.lines().collect();
+        assert_eq!(lines[0], "a.txt · lines 398-500 of 500");
+        assert_eq!(lines[1], "398 | 398");
+        assert_eq!(lines[2], "399 | 399");
+        assert_eq!(*lines.last().unwrap(), "500 | 500");
+    }
+
+    #[tokio::test]
+    async fn read_beyond_eof_is_a_clear_error() {
+        let dir = TestDir::new();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "read",
+                json!({ "path": "a.txt", "start": 995, "end": 1010 }),
+            ))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("beyond EOF"));
+    }
+
+    #[tokio::test]
+    async fn read_lines_alias_still_works() {
+        let dir = TestDir::new();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "read_lines",
+                json!({ "path": "a.txt", "start": 1, "end": 2 }),
+            ))
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.output.contains("1 | one"));
+    }
+
+    #[tokio::test]
+    async fn read_hides_comments_by_default_and_includes_on_demand() {
+        let dir = TestDir::new();
+        std::fs::write(
+            dir.path().join("a.py"),
+            "# license header\nimport os\n# setup flag\nx = 1\n",
+        )
+        .unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+
+        let outcome = tools
+            .execute(&call("read", json!({ "path": "a.py" })))
+            .await;
+        assert!(!outcome.is_error);
+        let text = &outcome.output;
+        assert!(!text.contains("license header"));
+        assert!(!text.contains("setup flag"));
+        assert!(text.contains("import os"));
+        assert!(text.contains("x = 1"));
+        assert!(text.contains("comment lines hidden"));
+
+        let outcome = tools
+            .execute(&call(
+                "read",
+                json!({ "path": "a.py", "include_comment": true }),
+            ))
+            .await;
+        assert!(outcome.output.contains("license header"));
+        assert!(outcome.output.contains("setup flag"));
+    }
+
+    #[tokio::test]
+    async fn read_keeps_attribute_and_preprocessor_lines() {
+        let dir = TestDir::new();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "#[derive(Clone)]\npub struct S;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.c"),
+            "#include <stdio.h>\nint main(void) { return 0; }\n",
+        )
+        .unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call("read", json!({ "path": "lib.rs" })))
+            .await;
+        assert!(outcome.output.contains("#[derive(Clone)]"));
+        let outcome = tools
+            .execute(&call("read", json!({ "path": "main.c" })))
+            .await;
+        assert!(outcome.output.contains("#include <stdio.h>"));
+    }
+
+    #[tokio::test]
+    async fn read_filters_block_comments_across_ranges() {
+        let dir = TestDir::new();
+        std::fs::write(
+            dir.path().join("a.go"),
+            "/* start\nstill comment\nend */\npackage main\n",
+        )
+        .unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "read",
+                json!({ "path": "a.go", "start": 2, "end": 4 }),
+            ))
+            .await;
+        assert!(!outcome.is_error);
+        let text = &outcome.output;
+        assert!(!text.contains("still comment"));
+        assert!(text.contains("package main"));
+    }
+
+    #[tokio::test]
+    async fn exec_timeout_argument_is_honored() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let started = std::time::Instant::now();
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "sleep 30", "timeout": 1 }),
+            ))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("timed out after 1s"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn exec_timeout_rejects_out_of_range() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call("exec", json!({ "cmd": "echo hi", "timeout": 500 })))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("between 1 and 120"));
+    }
+
+    #[tokio::test]
+    async fn exec_persistent_keeps_state_between_calls() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "cd sub && export MARKER=pithgrid", "persistent": true }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+
+        let outcome = tools
+            .execute(&call("exec", json!({ "cmd": "pwd; echo $MARKER", "persistent": true })))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("/sub"));
+        assert!(outcome.output.contains("pithgrid"));
+    }
+
+    #[tokio::test]
+    async fn exec_persistent_captures_exit_code_and_stderr() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        // The subshell keeps the persistent shell alive after a failing
+        // command, exactly like a real failing build step would.
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "( echo boom >&2; exit 3 )", "persistent": true }),
+            ))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("exit 3"), "{}", outcome.output);
+        assert!(outcome.output.contains("boom"));
+        // The session survives a failed command and still works afterwards.
+        let outcome = tools
+            .execute(&call("exec", json!({ "cmd": "echo alive", "persistent": true })))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+    }
+
+    #[tokio::test]
+    async fn exec_streams_output_chunks() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = tools
+            .execute_with_progress(
+                &call("exec", json!({ "cmd": "echo streamed" })),
+                tx,
+            )
+            .await;
+        assert!(!outcome.is_error);
+        let mut chunks = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            chunks.push(chunk);
+        }
+        assert!(chunks
+            .iter()
+            .any(|chunk| chunk.contains("streamed")));
     }
 
     #[tokio::test]

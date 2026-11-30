@@ -21,6 +21,7 @@ use crate::{
 // The UI paints no background of its own: neutral text follows the terminal
 // theme and only the accents use fixed colors.
 const BORDER: Color = Color::DarkGray;
+const DIM: Color = Color::DarkGray;
 const TEXT: Color = Color::Reset;
 const USER: Color = Color::Rgb(88, 166, 255);
 /// PithGrid brand green.
@@ -99,6 +100,9 @@ struct ToolBlock {
     arguments: Value,
     output: Option<ToolOutput>,
     expanded: bool,
+    /// When the call started; drives the running badge and elapsed time.
+    started_at: Instant,
+    duration: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -279,6 +283,9 @@ pub struct App {
     slash_selected: usize,
     slash_dismissed: bool,
     focused_block: Option<String>,
+    /// Animation frame at which the first thinking delta arrived; drives the
+    /// slow pondering-color → thinking-color transition.
+    thinking_started_frame: Option<u64>,
 }
 
 impl App {
@@ -324,6 +331,7 @@ impl App {
             tmux: false,
             stop_armed: false,
             stop_deadline: None,
+            thinking_started_frame: None,
             slash_selected: 0,
             slash_dismissed: false,
             focused_block: None,
@@ -357,6 +365,8 @@ impl App {
                             arguments,
                             output: None,
                             expanded: false,
+                            started_at: Instant::now(),
+                            duration: None,
                         }));
                     }
                 }
@@ -376,6 +386,8 @@ impl App {
                                 is_error: false,
                             }),
                             expanded: false,
+                            started_at: Instant::now(),
+                            duration: None,
                         }));
                     }
                 }
@@ -525,6 +537,9 @@ impl App {
                         streaming: true,
                         expanded: false,
                     });
+                    if self.thinking_started_frame.is_none() {
+                        self.thinking_started_frame = Some(self.animation_frame);
+                    }
                     self.focused_block = Some(id);
                     self.inspector_scroll = 0;
                 }
@@ -541,6 +556,8 @@ impl App {
                     arguments,
                     output: None,
                     expanded: false,
+                    started_at: Instant::now(),
+                    duration: None,
                 }));
                 self.focused_block = Some(id);
                 self.inspector_scroll = 0;
@@ -562,8 +579,13 @@ impl App {
                             is_error,
                         }),
                         expanded: false,
+                        started_at: Instant::now(),
+                        duration: None,
                     }));
                 }
+            }
+            AgentEvent::ToolOutput { id, chunk } => {
+                self.append_tool_output(&id, chunk);
             }
             AgentEvent::CostUpdate(cost) => self.cost = Some(cost),
             AgentEvent::ApprovalRequired {
@@ -1373,6 +1395,12 @@ impl App {
         self.input.line_count()
     }
 
+    /// Busy right after a prompt was sent, before any thinking or reply
+    /// arrived: the "pondering" window shown as its own chip.
+    pub fn is_pondering(&self) -> bool {
+        self.busy && matches!(self.entries.last(), Some(ChatEntry::User(_)))
+    }
+
     #[cfg(test)]
     pub fn chat_lines(&self, width: u16) -> Vec<Line<'static>> {
         self.render_chat(width).lines
@@ -1430,17 +1458,25 @@ impl App {
                     let selected = self.focused_block.as_deref() == Some(id.as_str());
                     let mut spans = Vec::new();
                     spans.push(Span::styled("› ", Style::default().fg(BORDER)));
-                    let title = "Thinking";
-                    let count = title.chars().count().max(1) as f32;
-                    for (index, character) in title.chars().enumerate() {
-                        let position = index as f32 / count + self.animation_frame as f32 * 0.035;
-                        let mut style = Style::default()
-                            .fg(gradient_color(position))
-                            .add_modifier(Modifier::BOLD);
+                    if *streaming {
+                        // Animated: the pondering light blue slowly eases into
+                        // the thinking purple while a white crest sweeps across.
+                        let base = self.thinking_wave_base();
+                        let title = "Thinking";
+                        for (index, character) in title.chars().enumerate() {
+                            let mut style =
+                                wave_style(index, title.len(), self.animation_frame, base);
+                            if selected {
+                                style = style.add_modifier(Modifier::UNDERLINED);
+                            }
+                            spans.push(Span::styled(character.to_string(), style));
+                        }
+                    } else {
+                        let mut style = Style::default().fg(THINKING).add_modifier(Modifier::BOLD);
                         if selected {
                             style = style.add_modifier(Modifier::UNDERLINED);
                         }
-                        spans.push(Span::styled(character.to_string(), style));
+                        spans.push(Span::styled("Thinking", style));
                     }
                     spans.push(Span::styled(
                         if *expanded { " [-]" } else { " [+]" },
@@ -1454,14 +1490,12 @@ impl App {
                     }
                     lines.push(Line::from(spans));
                     if *expanded {
-                        for line in hard_wrap(text, width.saturating_sub(2).max(1)) {
-                            push_prefixed(
-                                &mut lines,
-                                &line,
-                                width,
-                                "  ",
-                                Style::default().fg(THINKING),
-                            );
+                        // Thinking text gets the same markdown treatment as
+                        // replies, in the thinking color family.
+                        for mut line in crate::markdown::render(text, width.saturating_sub(2)) {
+                            let mut row = vec![Span::styled("  ", Style::default().fg(BORDER))];
+                            row.append(&mut line.spans);
+                            lines.push(Line::from(row));
                         }
                     }
                     blocks.push(BlockRange {
@@ -1507,6 +1541,25 @@ impl App {
                 }
             }
         }
+        // The prompt is away and the model has not started thinking yet.
+        if self.is_pondering() {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            let mut spans = vec![Span::styled("› ", Style::default().fg(BORDER))];
+            let title = "Pondering";
+            for (index, character) in title.chars().enumerate() {
+                spans.push(Span::styled(
+                    character.to_string(),
+                    wave_style(index, title.len(), self.animation_frame, PONDERING_BASE),
+                ));
+            }
+            spans.push(Span::styled(
+                format!(" {}", self.spinner()),
+                Style::default().fg(BORDER),
+            ));
+            lines.push(Line::from(spans));
+        }
         RenderedChat { lines, blocks }
     }
 
@@ -1524,8 +1577,8 @@ impl App {
             match entry {
                 ChatEntry::Thinking { id: block_id, text, .. } if block_id == id => {
                     lines.push(border_line(width, "thinking", '┌', '┐', THINKING));
-                    for line in hard_wrap(text, width.saturating_sub(4).max(1)) {
-                        push_box_line(&mut lines, &line, width, Style::default().fg(THINKING));
+                    for line in crate::markdown::render(text, width.saturating_sub(6).max(8)) {
+                        push_spans_wrapped(&mut lines, line.spans, width, "", true);
                     }
                     lines.push(border_line(width, "", '└', '┘', THINKING));
                     return lines;
@@ -1979,6 +2032,7 @@ impl App {
         for entry in self.entries.iter_mut().rev() {
             if let ChatEntry::Tool(tool) = entry {
                 if tool.id == id {
+                    tool.duration = Some(Instant::now().saturating_duration_since(tool.started_at));
                     tool.output = Some(ToolOutput {
                         text: output,
                         is_error,
@@ -1988,6 +2042,28 @@ impl App {
             }
         }
         false
+    }
+
+    /// Appends one streamed chunk to a still-running exec block. The final
+    /// `ToolResult` later replaces this growing buffer.
+    fn append_tool_output(&mut self, id: &str, chunk: String) {
+        self.follow_tail = true;
+        for entry in self.entries.iter_mut().rev() {
+            if let ChatEntry::Tool(tool) = entry {
+                if tool.id == id {
+                    match &mut tool.output {
+                        Some(output) => output.text.push_str(&chunk),
+                        None => {
+                            tool.output = Some(ToolOutput {
+                                text: chunk,
+                                is_error: false,
+                            });
+                        }
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     fn block_ids(&self) -> Vec<String> {
@@ -2130,23 +2206,45 @@ pub fn next_effort(effort: Option<ThinkingEffort>) -> Option<ThinkingEffort> {
     }
 }
 
-/// Smooth purple → blue → green gradient used by the animated Thinking chip.
-fn gradient_color(position: f32) -> Color {
-    const STOPS: [(u8, u8, u8); 4] = [
-        (188, 140, 255),
-        (88, 166, 255),
-        (52, 211, 153),
-        (188, 140, 255),
-    ];
-    let scaled = position.rem_euclid(1.0) * (STOPS.len() - 1) as f32;
-    let index = scaled.floor() as usize % (STOPS.len() - 1);
-    let fraction = scaled - scaled.floor();
-    let (r1, g1, b1) = STOPS[index];
-    let (r2, g2, b2) = STOPS[index + 1];
-    let mix = |first: u8, second: u8| {
-        (first as f32 + (second as f32 - first as f32) * fraction).round() as u8
-    };
-    Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
+/// Base color of the pondering chip: soft light blue, mixed with white by the
+/// sweeping crest of the wave animation.
+const PONDERING_BASE: (u8, u8, u8) = (125, 200, 255);
+const THINKING_RGB: (u8, u8, u8) = (188, 140, 255);
+/// How many ticks the pondering → thinking color handover takes.
+const THINKING_FADE_TICKS: f32 = 15.0;
+
+fn mix_rgb(first: (u8, u8, u8), second: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    (mix(first.0, second.0), mix(first.1, second.1), mix(first.2, second.2))
+}
+
+impl App {
+    /// Base wave color while thinking streams: starts as the pondering light
+    /// blue and eases into the thinking purple over `THINKING_FADE_TICKS`.
+    fn thinking_wave_base(&self) -> (u8, u8, u8) {
+        let Some(started) = self.thinking_started_frame else {
+            return THINKING_RGB;
+        };
+        let elapsed = self.animation_frame.saturating_sub(started) as f32;
+        let t = (elapsed / THINKING_FADE_TICKS).min(1.0);
+        mix_rgb(PONDERING_BASE, THINKING_RGB, t)
+    }
+}
+
+/// A white crest sweeps across the label over `base` — the spreading gradient
+/// used by the Pondering/Thinking chips.
+fn wave_style(index: usize, count: usize, frame: u64, base: (u8, u8, u8)) -> Style {
+    let count = count.max(1) as f32;
+    let position = index as f32 / count;
+    // The crest travels beyond the end before wrapping, giving a heartbeat
+    // pause between sweeps.
+    let phase = (frame as f32 * 0.07).rem_euclid(1.6);
+    let distance = (position - phase).abs();
+    let crest = (1.0 - distance / 0.35).clamp(0.0, 1.0);
+    let (r, g, b) = mix_rgb(base, (255, 255, 255), crest * 0.9);
+    Style::default()
+        .fg(Color::Rgb(r, g, b))
+        .add_modifier(Modifier::BOLD)
 }
 
 fn line_style(selected: bool, color: Color) -> Style {
@@ -2157,6 +2255,326 @@ fn line_style(selected: bool, color: Color) -> Style {
     }
 }
 
+/// Status mark for a tool title: running, succeeded or failed.
+fn tool_mark(tool: &ToolBlock) -> &'static str {
+    match &tool.output {
+        None => "⏳",
+        Some(output) => {
+            if output.is_error {
+                "✗"
+            } else {
+                "✓"
+            }
+        }
+    }
+}
+
+/// Elapsed-time suffix for a finished tool, e.g. ` · 1.2s`.
+fn tool_time(tool: &ToolBlock) -> String {
+    match (&tool.output, tool.duration) {
+        (Some(_), Some(duration)) => format!(" · {}", format_duration(duration)),
+        _ => String::new(),
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs_f32();
+    if seconds >= 60.0 {
+        format!("{}m {:.0}s", seconds as u64 / 60, seconds % 60.0)
+    } else if seconds >= 10.0 {
+        format!("{seconds:.0}s")
+    } else {
+        format!("{seconds:.1}s")
+    }
+}
+
+/// Renders a search/replace diff: paired lines get word-level emphasis,
+/// leftovers are plain `-`/`+` rows. `limit` caps the shown diff lines.
+fn push_diff_block(
+    lines: &mut Vec<Line<'static>>,
+    search: &str,
+    replace: &str,
+    width: usize,
+    indent: &str,
+    boxed: bool,
+    limit: usize,
+) {
+    let old: Vec<&str> = search.lines().collect();
+    let new: Vec<&str> = replace.lines().collect();
+    let pairs = old.len().min(new.len());
+    let total = old.len().max(new.len());
+    let mut shown = 0usize;
+    for index in 0..total {
+        if shown >= limit {
+            break;
+        }
+        if index < pairs {
+            let remaining = limit - shown;
+            if remaining >= 2 {
+                push_diff_pair(lines, old[index], new[index], width, indent, boxed, ERROR, ASSISTANT);
+                shown += 2;
+            } else {
+                // Only one slot left: show the removal plainly.
+                push_single_diff_line(lines, true, old[index], width, indent, boxed);
+                shown += 1;
+            }
+        } else if index < old.len() {
+            push_single_diff_line(lines, true, old[index], width, indent, boxed);
+            shown += 1;
+        } else {
+            push_single_diff_line(lines, false, new[index], width, indent, boxed);
+            shown += 1;
+        }
+    }
+    if total > shown {
+        let extra = total - shown;
+        let note = format!("… {} more diff lines", extra);
+        if boxed {
+            push_box_line(lines, &note, width, Style::default().fg(BORDER));
+        } else {
+            push_prefixed(lines, &note, width, indent, Style::default().fg(BORDER));
+        }
+    }
+}
+
+fn push_single_diff_line(
+    lines: &mut Vec<Line<'static>>,
+    removal: bool,
+    text: &str,
+    width: usize,
+    indent: &str,
+    boxed: bool,
+) {
+    let line = format!("{} {text}", if removal { "-" } else { "+" });
+    let color = if removal { ERROR } else { ASSISTANT };
+    if boxed {
+        push_box_line(lines, &line, width, Style::default().fg(color));
+    } else {
+        push_prefixed(lines, &line, width, indent, Style::default().fg(color));
+    }
+}
+
+/// Renders a paired `-`/`+` diff line set with the unchanged prefix and
+/// suffix kept normal and only the truly changed middle in bold. `boxed`
+/// selects the inspector box layout; otherwise the compact indent is used.
+fn push_diff_pair(
+    lines: &mut Vec<Line<'static>>,
+    old: &str,
+    new: &str,
+    width: usize,
+    indent: &str,
+    boxed: bool,
+    remove_color: Color,
+    add_color: Color,
+) {
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    let mut prefix = 0;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_chars.len() - prefix
+        && suffix < new_chars.len() - prefix
+        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let span = |text: String, base: Color, changed: bool| -> Span<'static> {
+        let mut style = Style::default().fg(base);
+        if changed {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        Span::styled(text, style)
+    };
+    let segment = |chars: &[char], range: (usize, usize), base: Color, changed: bool| -> Span<'static> {
+        span(chars[range.0..range.1].iter().collect(), base, changed)
+    };
+
+    let mut removal = vec![span("- ".to_string(), remove_color, false)];
+    if prefix > 0 {
+        removal.push(segment(&old_chars, (0, prefix), remove_color, false));
+    }
+    if old_chars.len() - suffix > prefix {
+        removal.push(segment(&old_chars, (prefix, old_chars.len() - suffix), remove_color, true));
+    }
+    if suffix > 0 {
+        removal.push(segment(&old_chars, (old_chars.len() - suffix, old_chars.len()), remove_color, false));
+    }
+    let mut addition = vec![span("+ ".to_string(), add_color, false)];
+    if prefix > 0 {
+        addition.push(segment(&new_chars, (0, prefix), add_color, false));
+    }
+    if new_chars.len() - suffix > prefix {
+        addition.push(segment(&new_chars, (prefix, new_chars.len() - suffix), add_color, true));
+    }
+    if suffix > 0 {
+        addition.push(segment(&new_chars, (new_chars.len() - suffix, new_chars.len()), add_color, false));
+    }
+
+    push_spans_wrapped(lines, removal, width, indent, boxed);
+    push_spans_wrapped(lines, addition, width, indent, boxed);
+}
+
+/// Wraps a styled span list as one logical line, in the box (`│ … │`) or
+/// compact-indent layout.
+fn push_spans_wrapped(
+    lines: &mut Vec<Line<'static>>,
+    spans: Vec<Span<'static>>,
+    width: usize,
+    indent: &str,
+    boxed: bool,
+) {
+    let content_width = if boxed {
+        width.saturating_sub(4).max(1)
+    } else {
+        width.saturating_sub(indent.width() + 2).max(1)
+    };
+    let flat: Vec<(char, Style)> = spans
+        .iter()
+        .flat_map(|span| span.content.chars().map(move |c| (c, span.style)))
+        .collect();
+    for chunk in chunk_chars(&flat, content_width) {
+        let mut row = Vec::new();
+        if boxed {
+            row.push(Span::styled("│ ".to_string(), Style::default().fg(BORDER)));
+        } else {
+            row.push(Span::styled(indent.to_string(), Style::default().fg(BORDER)));
+        }
+        row.extend(
+            chunk
+                .iter()
+                .map(|(character, style)| Span::styled(character.to_string(), *style)),
+        );
+        if boxed {
+            let used: usize = chunk
+                .iter()
+                .map(|(character, _)| UnicodeWidthChar::width(*character).unwrap_or(0))
+                .sum();
+            let padding = content_width.saturating_sub(used);
+            row.push(Span::styled(
+                format!("{} │", " ".repeat(padding)),
+                Style::default().fg(BORDER),
+            ));
+        }
+        lines.push(Line::from(row));
+    }
+}
+
+fn chunk_chars(chars: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut used = 0usize;
+    for &(character, style) in chars {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + character_width > width && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push((character, style));
+        used += character_width;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Splits one `NNN | content` read-output line into dim number, border pipe
+/// and text-content spans so the inspector has a clear contrast hierarchy.
+fn read_line_spans(source: &str, base_color: Color) -> Vec<Span<'static>> {
+    if let Some(position) = source.find(" | ") {
+        let (number, rest) = source.split_at(position);
+        if number.chars().all(|character| character.is_ascii_digit()) && !number.is_empty() {
+            return vec![
+                Span::styled(number.to_string(), Style::default().fg(DIM)),
+                Span::styled(" | ".to_string(), Style::default().fg(BORDER)),
+                Span::styled(rest[3..].to_string(), Style::default().fg(base_color)),
+            ];
+        }
+    }
+    vec![Span::styled(source.to_string(), Style::default().fg(BORDER))]
+}
+
+/// Box-layout read line: dim number, border pipe, text content, wrapped
+/// continuations aligned under the content column.
+fn push_read_box_line(lines: &mut Vec<Line<'static>>, source: &str, width: usize) {
+    if width < 6 {
+        lines.push(Line::from(Span::styled(
+            source.to_string(),
+            Style::default().fg(TEXT),
+        )));
+        return;
+    }
+    let inner = width - 4;
+    let spans = read_line_spans(source, TEXT);
+    if spans.len() == 1 {
+        // Header or metadata line — muted.
+        push_box_line(lines, source, width, Style::default().fg(BORDER));
+        return;
+    }
+    let number_width = spans[0].content.width();
+    let content_width = inner.saturating_sub(number_width + 3).max(1);
+    let wrapped = hard_wrap(&spans[2].content, content_width);
+    for (index, line) in wrapped.iter().enumerate() {
+        let mut row = vec![Span::styled("│ ", Style::default().fg(BORDER))];
+        if index == 0 {
+            row.push(spans[0].clone());
+            row.push(Span::styled(" | ", Style::default().fg(BORDER)));
+        } else {
+            row.push(Span::styled(
+                " ".repeat(number_width),
+                Style::default().fg(DIM),
+            ));
+            row.push(Span::styled("   ", Style::default().fg(BORDER)));
+        }
+        row.push(Span::styled(line.clone(), Style::default().fg(TEXT)));
+        let used = number_width + 3 + line.width();
+        row.push(Span::styled(
+            format!("{} │", " ".repeat(inner.saturating_sub(used))),
+            Style::default().fg(BORDER),
+        ));
+        lines.push(Line::from(row));
+    }
+}
+
+/// Compact transcript read line with the same number/pipe/content hierarchy.
+fn push_read_compact_line(
+    lines: &mut Vec<Line<'static>>,
+    source: &str,
+    width: usize,
+    indent: &str,
+) {
+    let spans = read_line_spans(source, TEXT);
+    if spans.len() == 1 {
+        push_prefixed(lines, source, width, indent, Style::default().fg(BORDER));
+        return;
+    }
+    let number_width = spans[0].content.width();
+    let content_width = width
+        .saturating_sub(indent.width() + number_width + 3)
+        .max(1);
+    let wrapped = hard_wrap(&spans[2].content, content_width);
+    for (index, line) in wrapped.iter().enumerate() {
+        let mut row = vec![Span::styled(indent.to_string(), Style::default().fg(BORDER))];
+        if index == 0 {
+            row.push(spans[0].clone());
+            row.push(Span::styled(" | ", Style::default().fg(BORDER)));
+        } else {
+            row.push(Span::styled(
+                " ".repeat(number_width + 3),
+                Style::default().fg(BORDER),
+            ));
+        }
+        row.push(Span::styled(line.clone(), Style::default().fg(TEXT)));
+        lines.push(Line::from(row));
+    }
+}
+
 fn render_tool_compact(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolBlock,
@@ -2164,35 +2582,33 @@ fn render_tool_compact(
     selected: bool,
 ) {
     let indent = "  ";
-    let content_width = width.saturating_sub(indent.width()).max(1);
     match tool.name.as_str() {
-        "read_lines" => {
+        "read" | "read_lines" => {
             let path = string_argument(&tool.arguments, "path").unwrap_or("?");
             let start = tool.arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
-            let end = tool.arguments.get("end").and_then(Value::as_u64).unwrap_or(start);
+            let end = tool
+                .arguments
+                .get("end")
+                .and_then(Value::as_u64)
+                .unwrap_or(start + 199);
             lines.push(Line::from(Span::styled(
-                format!("› read_lines {path}:{start}-{end}"),
+                format!("› {} read {path}:{start}-{end}{}", tool_mark(tool), tool_time(tool)),
                 line_style(selected, TOOL),
             )));
             if let Some(output) = &tool.output {
                 if output.text.starts_with("[Pruned:") {
                     push_prefixed(lines, &output.text, width, indent, Style::default().fg(WARNING));
                 } else {
-                    let numbered: Vec<String> = output
-                        .text
-                        .lines()
-                        .enumerate()
-                        .map(|(index, line)| format!("{:>4} {line}", start + index as u64))
-                        .collect();
-                    for source in numbered.iter().take(4) {
-                        for wrapped in hard_wrap(source, content_width) {
-                            push_prefixed(lines, &wrapped, width, indent, Style::default().fg(ASSISTANT));
-                        }
+                    // Tool output already carries true line numbers.
+                    let shown: Vec<&str> = output.text.lines().take(5).collect();
+                    for source in &shown {
+                        push_read_compact_line(lines, source, width, indent);
                     }
-                    if numbered.len() > 4 {
+                    let total = output.text.lines().count();
+                    if total > shown.len() {
                         push_prefixed(
                             lines,
-                            &format!("… {} more lines", numbered.len() - 4),
+                            &format!("… {} more lines", total - shown.len()),
                             width,
                             indent,
                             Style::default().fg(BORDER),
@@ -2204,37 +2620,19 @@ fn render_tool_compact(
         "patch_file" => {
             let path = string_argument(&tool.arguments, "path").unwrap_or("?");
             lines.push(Line::from(Span::styled(
-                format!("› patch_file {path}"),
+                format!("› {} patch_file {path}{}", tool_mark(tool), tool_time(tool)),
                 line_style(selected, TOOL),
             )));
             let search = string_argument(&tool.arguments, "search");
             let replace = string_argument(&tool.arguments, "replace");
             if let (Some(search), Some(replace)) = (search, replace) {
-                let mut diff: Vec<(String, Color)> = search
-                    .lines()
-                    .map(|line| (format!("- {line}"), ERROR))
-                    .collect();
-                diff.extend(replace.lines().map(|line| (format!("+ {line}"), ASSISTANT)));
-                for (line, color) in diff.iter().take(6) {
-                    for wrapped in hard_wrap(line, content_width) {
-                        push_prefixed(lines, &wrapped, width, indent, Style::default().fg(*color));
-                    }
-                }
-                if diff.len() > 6 {
-                    push_prefixed(
-                        lines,
-                        &format!("… {} more diff lines", diff.len() - 6),
-                        width,
-                        indent,
-                        Style::default().fg(BORDER),
-                    );
-                }
+                push_diff_block(lines, &search, &replace, width, indent, false, 6);
             }
             push_compact_status(lines, tool, width, indent);
         }
         "exec" => {
             lines.push(Line::from(Span::styled(
-                "› exec",
+                format!("› {} exec{}", tool_mark(tool), tool_time(tool)),
                 line_style(selected, TOOL),
             )));
             let command = string_argument(&tool.arguments, "cmd")
@@ -2246,7 +2644,7 @@ fn render_tool_compact(
         }
         _ => {
             lines.push(Line::from(Span::styled(
-                format!("› {}", tool.name),
+                format!("› {} {}{}", tool_mark(tool), tool.name, tool_time(tool)),
                 line_style(selected, TOOL),
             )));
             push_prefixed(
@@ -2325,7 +2723,7 @@ fn render_tool(
         TOOL
     };
     match tool.name.as_str() {
-        "read_lines" => render_read_tool(lines, tool, width, color),
+        "read" | "read_lines" => render_read_tool(lines, tool, width, color),
         "patch_file" => render_patch_tool(lines, tool, width, color),
         "exec" => render_exec_tool(lines, tool, width, color),
         _ => render_generic_tool(lines, tool, width, color),
@@ -2335,29 +2733,27 @@ fn render_tool(
 fn render_read_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
     let path = string_argument(&tool.arguments, "path").unwrap_or("?");
     let start = tool.arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
-    let end = tool.arguments.get("end").and_then(Value::as_u64).unwrap_or(start);
-    let title = format!("read_lines {path}:{start}-{end}");
+    let end = tool
+        .arguments
+        .get("end")
+        .and_then(Value::as_u64)
+        .unwrap_or(start + 199);
+    let title = format!("{} read {path}:{start}-{end}{}", tool_mark(tool), tool_time(tool));
     lines.push(border_line(width, &title, '┌', '┐', color));
     if let Some(output) = &tool.output {
         if output.text.starts_with("[Pruned:") {
             push_box_line(lines, &output.text, width, Style::default().fg(WARNING));
         } else {
-            let numbered: Vec<String> = output
-                .text
-                .lines()
-                .enumerate()
-                .map(|(index, line)| format!("{:>4} {line}", start + index as u64))
-                .collect();
-            let limit = if tool.expanded { 500 } else { 3 };
-            for source in numbered.iter().take(limit) {
-                for wrapped in hard_wrap(source, width.saturating_sub(4).max(1)) {
-                    push_box_line(lines, &wrapped, width, Style::default().fg(ASSISTANT));
-                }
+            // Tool output already carries true line numbers and a header.
+            let shown: Vec<&str> = output.text.lines().take(if tool.expanded { 500 } else { 4 }).collect();
+            for source in &shown {
+                push_read_box_line(lines, source, width);
             }
-            if numbered.len() > limit {
+            let total = output.text.lines().count();
+            if total > shown.len() {
                 push_box_line(
                     lines,
-                    &format!("… {} more lines", numbered.len() - limit),
+                    &format!("… {} more lines", total - shown.len()),
                     width,
                     Style::default().fg(BORDER),
                 );
@@ -2371,7 +2767,7 @@ fn render_read_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usi
 
 fn render_patch_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
     let path = string_argument(&tool.arguments, "path").unwrap_or("?");
-    let title = format!("patch_file {path}");
+    let title = format!("{} patch_file {path}{}", tool_mark(tool), tool_time(tool));
     lines.push(border_line(width, &title, '┌', '┐', color));
     let search = string_argument(&tool.arguments, "search")
         .or_else(|| string_argument(&tool.arguments, "old_text"));
@@ -2380,24 +2776,7 @@ fn render_patch_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: us
     let limit = if tool.expanded { 500 } else { 8 };
     match (search, replace) {
         (Some(search), Some(replace)) => {
-            let mut diff: Vec<(String, Color)> = search
-                .lines()
-                .map(|line| (format!("- {line}"), ERROR))
-                .collect();
-            diff.extend(replace.lines().map(|line| (format!("+ {line}"), ASSISTANT)));
-            for (line, line_color) in diff.iter().take(limit) {
-                for wrapped in hard_wrap(line, width.saturating_sub(4).max(1)) {
-                    push_box_line(lines, &wrapped, width, Style::default().fg(*line_color));
-                }
-            }
-            if diff.len() > limit {
-                push_box_line(
-                    lines,
-                    &format!("… {} more diff lines", diff.len() - limit),
-                    width,
-                    Style::default().fg(BORDER),
-                );
-            }
+            push_diff_block(lines, &search, &replace, width, "", true, limit);
         }
         _ => {
             if let Ok(pretty) = serde_json::to_string_pretty(&tool.arguments) {
@@ -2412,7 +2791,7 @@ fn render_patch_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: us
 }
 
 fn render_exec_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
-    lines.push(border_line(width, "exec", '┌', '┐', color));
+    lines.push(border_line(width, &format!("{} exec{}", tool_mark(tool), tool_time(tool)), '┌', '┐', color));
     let command = string_argument(&tool.arguments, "cmd")
         .or_else(|| string_argument(&tool.arguments, "command"))
         .unwrap_or("?");
@@ -2425,7 +2804,7 @@ fn render_exec_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usi
 }
 
 fn render_generic_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
-    lines.push(border_line(width, &tool.name, '┌', '┐', color));
+    lines.push(border_line(width, &format!("{} {}{}", tool_mark(tool), tool.name, tool_time(tool)), '┌', '┐', color));
     let summary = tool_summary(&tool.name, &tool.arguments);
     for line in hard_wrap(&summary, width.saturating_sub(4).max(1)) {
         push_box_line(lines, &line, width, Style::default().fg(BORDER));
@@ -2482,10 +2861,13 @@ fn push_tool_status(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usi
 
 fn tool_summary(name: &str, arguments: &Value) -> String {
     match name {
-        "read_lines" => {
+        "read" | "read_lines" => {
             let path = string_argument(arguments, "path").unwrap_or("?");
             let start = arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
-            let end = arguments.get("end").and_then(Value::as_u64).unwrap_or(start);
+            let end = arguments
+                .get("end")
+                .and_then(Value::as_u64)
+                .unwrap_or(start + 199);
             format!("{path}:{start}-{end}")
         }
         "patch_file" => string_argument(arguments, "path").unwrap_or("?").to_string(),
@@ -2638,6 +3020,160 @@ mod tests {
 
     use super::*;
 
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn pondering_chip_shows_before_thinking_then_hands_over() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.push_user("plan the parser".into());
+        let lines = app.chat_lines(60);
+        assert!(lines.iter().any(|line| line_text(line).contains("Pondering")));
+
+        app.handle_event(AgentEvent::Thinking("step by step".into()));
+        let lines = app.chat_lines(60);
+        assert!(!lines.iter().any(|line| line_text(line).contains("Pondering")));
+        assert!(lines.iter().any(|line| line_text(line).contains("Thinking")));
+
+        // Answer text seals the thinking block: no more spinner chip.
+        app.handle_event(AgentEvent::TokenStream("here we go".into()));
+        assert!(app.entries.last().is_some_and(|entry| {
+            matches!(entry, ChatEntry::Assistant { streaming: true, .. })
+        }));
+    }
+
+    #[test]
+    fn tool_title_shows_status_badge_and_duration() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.entries.push(ChatEntry::Tool(ToolBlock {
+            id: "call_1".into(),
+            name: "exec".into(),
+            arguments: json!({"cmd":"ls"}),
+            output: None,
+            expanded: false,
+            started_at: Instant::now(),
+            duration: None,
+        }));
+        let lines = app.chat_lines(60);
+        assert!(lines.iter().any(|line| line_text(line).contains("⏳")));
+
+        app.set_tool_output("call_1", "done".into(), false);
+        let lines = app.chat_lines(60);
+        assert!(lines
+            .iter()
+            .any(|line| line_text(line).contains("✓ exec")));
+
+        app.set_tool_output("call_1", "boom".into(), true);
+        let lines = app.chat_lines(60);
+        assert!(lines
+            .iter()
+            .any(|line| line_text(line).contains("✗ exec")));
+
+        // Fixed duration renders as a human readable suffix.
+        let mut app2 = App::new("mock", "mock", 0, None);
+        app2.entries.push(ChatEntry::Tool(ToolBlock {
+            id: "call_2".into(),
+            name: "exec".into(),
+            arguments: json!({"cmd":"ls"}),
+            output: Some(ToolOutput { text: "ok".into(), is_error: false }),
+            expanded: false,
+            started_at: Instant::now(),
+            duration: Some(Duration::from_millis(1200)),
+        }));
+        let lines = app2.chat_lines(60);
+        assert!(lines
+            .iter()
+            .any(|line| line_text(line).contains("✓ exec · 1.2s")));
+    }
+
+    #[test]
+    fn expanded_thinking_body_is_markdown_rendered() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::Thinking(
+            "checking\n\n- one\n- two".into(),
+        ));
+        if let Some(ChatEntry::Thinking { expanded, .. }) = app.entries.last_mut() {
+            *expanded = true;
+        }
+        let lines = app.chat_lines(60);
+        let text: Vec<String> = lines.iter().map(|line| line_text(line)).collect();
+        assert!(text.iter().any(|line| line.contains("• one")));
+        assert!(text.iter().any(|line| line.contains("• two")));
+    }
+
+    #[test]
+    fn word_diff_emphasises_only_the_changed_middle() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.entries.push(ChatEntry::Tool(ToolBlock {
+            id: "call_3".into(),
+            name: "patch_file".into(),
+            arguments: json!({
+                "path": "a.rs",
+                "search": "let value = compute(x);",
+                "replace": "let value = compute(y);"
+            }),
+            output: Some(ToolOutput { text: "ok".into(), is_error: false }),
+            expanded: false,
+            started_at: Instant::now(),
+            duration: Some(Duration::from_millis(40)),
+        }));
+        let lines = app.chat_lines(80);
+        let text: Vec<String> = lines.iter().map(|line| line_text(line)).collect();
+        assert!(text.iter().any(|line| line.contains("- let value = compute(x);")));
+        assert!(text.iter().any(|line| line.contains("+ let value = compute(y);")));
+        // The changed character is bold in both rows.
+        let changed: Vec<&Line<'static>> = lines
+            .iter()
+            .filter(|line| line_text(line).contains("compute("))
+            .collect();
+        assert!(changed.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.content == "x" || span.content.contains('x')
+                && span.style.add_modifier.contains(Modifier::BOLD))));
+    }
+
+    #[test]
+    fn read_lines_render_with_contrast_hierarchy() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.entries.push(ChatEntry::Tool(ToolBlock {
+            id: "call_4".into(),
+            name: "read".into(),
+            arguments: json!({"path":"a.rs"}),
+            output: Some(ToolOutput {
+                text: "a.rs · lines 1-2 of 10\n12 | fn main() {}\n13 | }".into(),
+                is_error: false,
+            }),
+            expanded: false,
+            started_at: Instant::now(),
+            duration: Some(Duration::from_millis(40)),
+        }));
+        let lines = app.chat_lines(60);
+        let numbered = lines
+            .iter()
+            .find(|line| line_text(line).contains("fn main"))
+            .expect("content line rendered");
+        let number_span = numbered
+            .spans
+            .iter()
+            .find(|span| span.content == "12")
+            .expect("line number kept as its own span");
+        assert_eq!(number_span.style.fg, Some(DIM));
+        let pipe = numbered
+            .spans
+            .iter()
+            .find(|span| span.content.trim() == "|")
+            .expect("pipe span");
+        assert_eq!(pipe.style.fg, Some(BORDER));
+        let content = numbered
+            .spans
+            .iter()
+            .find(|span| span.content.contains("fn main"))
+            .unwrap();
+        assert_eq!(content.style.fg, Some(TEXT));
+    }
+
     #[test]
     fn plain_t_bracket_and_bracket_type_into_the_composer() {
         let mut app = App::new("mock", "mock", 0, None);
@@ -2683,6 +3219,8 @@ mod tests {
                 is_error: false,
             }),
             expanded: false,
+            started_at: Instant::now(),
+            duration: None,
         }));
         let history = app.visible_history();
         assert_eq!(history.len(), 3);
@@ -2952,21 +3490,21 @@ mod tests {
         let mut app = App::new("mock", "mock", 0, None);
         app.handle_event(AgentEvent::ToolCall {
             id: "read-1".into(),
-            name: "read_lines".into(),
+            name: "read".into(),
             arguments: json!({"path": "src/main.rs", "start": 2, "end": 3}),
         });
         app.handle_event(AgentEvent::ToolResult {
             id: "read-1".into(),
-            name: "read_lines".into(),
-            output: "fn main() {}\nprintln!(\"hi\");".into(),
+            name: "read".into(),
+            output: "src/main.rs · lines 2-3 of 9\n2 | fn main() {}\n3 | println!(\"hi\");".into(),
             is_error: false,
         });
         let chat = render_text(&app, 80);
-        assert!(chat.contains("› read_lines src/main.rs:2-3"));
+        assert!(chat.contains("✓ read src/main.rs:2-3"));
         let inspector = render_inspector_text(&app, 80);
-        assert!(inspector.contains("read_lines src/main.rs:2-3"));
-        assert!(inspector.contains("   2 fn main() {}"));
-        assert!(inspector.contains("   3 println!(\"hi\");"));
+        assert!(inspector.contains("read src/main.rs:2-3"));
+        assert!(inspector.contains("2 | fn main() {}"));
+        assert!(inspector.contains("3 | println!(\"hi\");"));
     }
 
     #[test]
@@ -2978,7 +3516,7 @@ mod tests {
             arguments: json!({"path": "a.txt", "search": "old", "replace": "new"}),
         });
         let chat = render_text(&app, 80);
-        assert!(chat.contains("› patch_file a.txt"));
+        assert!(chat.contains("⏳ patch_file a.txt"));
         let inspector = render_inspector_text(&app, 80);
         assert!(inspector.contains("patch_file a.txt"));
         assert!(inspector.contains("- old"));

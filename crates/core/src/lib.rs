@@ -9,6 +9,7 @@ pub mod context_pruner;
 pub mod event;
 pub mod llm;
 pub mod permissions;
+pub mod paths;
 pub mod prompt;
 pub mod providers;
 pub mod repo_map;

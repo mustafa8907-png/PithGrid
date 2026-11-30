@@ -33,15 +33,21 @@ outcomes, open TODOs, and constraints. Be concise but technical. Reply with only
 /// read/patch/exec cycles, so the cap is deliberately generous; a runaway
 /// loop is still bounded and `PITHGRID_MAX_STEPS` can tighten it.
 pub const DEFAULT_MAX_STEPS: usize = 100;
-/// Default number of retries for transient provider failures.
-pub const DEFAULT_LLM_RETRIES: usize = 3;
+/// Default number of retries for transient provider failures. Provider
+/// blips are the single largest cause of lost turns, so the budget is
+/// deliberately generous; backoff (400 ms → 4 s) bounds the wait.
+pub const DEFAULT_LLM_RETRIES: usize = 10;
 const RETRY_BASE_DELAY_MS: u64 = 400;
 const RETRY_MAX_DELAY_MS: u64 = 4_000;
 /// Sent to the model when a stream dies after partial output so the turn
-/// continues instead of ending at a provider glitch.
-const CONTINUE_AFTER_ERROR: &str = "The previous reply was interrupted by a transient \
-provider error. Continue exactly where you stopped and do not repeat work that is already \
-complete.";
+/// continues instead of ending at a provider glitch. The partial reply,
+/// including any reasoning, is preserved in the transcript above this
+/// message; the wording anchors the model to the next unfinished step so it
+/// neither restarts its plan nor repeats finished work.
+const CONTINUE_AFTER_ERROR: &str = "Your previous reply was cut off by a transient \
+provider error; the partial reply above (including your earlier thinking) is preserved. \
+Continue from the exact next unfinished action. Do not rebuild or restate your plan, do not \
+repeat tool calls that already have results, and do not start over.";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pricing {
@@ -457,26 +463,45 @@ impl Agent {
                         partial_calls,
                         usage,
                     } => {
-                        if text.is_empty()
-                            && partial_calls.is_empty()
-                            && attempts < self.config.llm_retries
-                        {
-                            attempts += 1;
-                            emit(
-                                events,
-                                AgentEvent::Notice(format!(
-                                    "empty model response; retrying ({}/{})",
-                                    attempts, self.config.llm_retries
-                                )),
-                            )
-                            .await?;
-                            match retry_backoff(attempts - 1, commands, queued).await? {
-                                RetryWait::Elapsed => continue,
-                                RetryWait::Cancel => {
-                                    emit(events, AgentEvent::TurnDone).await?;
-                                    return Ok(TurnOutcome::Continue);
+                        if text.is_empty() && partial_calls.is_empty() {
+                            // A stream that finished with only reasoning
+                            // still leaves usable context: keep it and ask
+                            // the model to continue instead of making it
+                            // think from scratch again.
+                            if !thinking.is_empty()
+                                && recoveries < self.config.llm_retries
+                            {
+                                recoveries += 1;
+                                push_message(
+                                    messages,
+                                    session,
+                                    assistant_with_thinking(text, &thinking, "", Vec::new()),
+                                );
+                                push_message(
+                                    messages,
+                                    session,
+                                    ChatMessage::user(CONTINUE_AFTER_ERROR),
+                                );
+                                continue 'steps;
+                            }
+                            if attempts < self.config.llm_retries {
+                                attempts += 1;
+                                emit(
+                                    events,
+                                    AgentEvent::Notice(format!(
+                                        "empty model response; retrying ({}/{})",
+                                        attempts, self.config.llm_retries
+                                    )),
+                                )
+                                .await?;
+                                match retry_backoff(attempts - 1, commands, queued).await? {
+                                    RetryWait::Elapsed => continue,
+                                    RetryWait::Cancel => {
+                                        emit(events, AgentEvent::TurnDone).await?;
+                                        return Ok(TurnOutcome::Continue);
+                                    }
+                                    RetryWait::Quit => return Ok(TurnOutcome::Quit),
                                 }
-                                RetryWait::Quit => return Ok(TurnOutcome::Quit),
                             }
                         }
                         break (text, thinking, thinking_signature, partial_calls, usage);
@@ -516,14 +541,17 @@ impl Agent {
                                 }
                                 RetryWait::Quit => return Ok(TurnOutcome::Quit),
                             }
-                            if text.is_empty() {
+                            if text.is_empty() && thinking.is_empty() {
                                 // Nothing reached the client, so replaying
                                 // the same request is safe.
                                 continue;
                             }
-                            // Part of the reply was already shown. Keep it
-                            // and ask the model to continue rather than
-                            // replaying tokens or dropping the turn.
+                            // Part of the reply was already produced. Keep
+                            // it (reasoning included, so a plan formed
+                            // before the drop survives) and ask the model
+                            // to continue rather than replaying tokens,
+                            // re-thinking from scratch, or dropping the
+                            // turn.
                             if recoveries < self.config.llm_retries {
                                 recoveries += 1;
                                 push_message(
@@ -762,7 +790,7 @@ impl Agent {
                 } else {
                     match decide(self.config.mode, &call.name, &arguments).await {
                         Decision::Allow => {
-                            execute_with_cancel(&self.tools, call, commands, queued).await?
+                            execute_with_cancel(&self.tools, call, commands, queued, events).await?
                         }
                         Decision::Reject(reason) => ToolExecution::Done(ToolOutcome {
                             output: reason,
@@ -774,7 +802,7 @@ impl Agent {
                                 .await?
                             {
                                 Approval::Allow => {
-                                    execute_with_cancel(&self.tools, call, commands, queued)
+                                    execute_with_cancel(&self.tools, call, commands, queued, events)
                                         .await?
                                 }
                                 Approval::Deny(reason) => ToolExecution::Done(ToolOutcome {
@@ -817,7 +845,7 @@ impl Agent {
                                 .await?
                             {
                                 Approval::Allow => {
-                                    execute_with_cancel(&self.tools, call, commands, queued)
+                                    execute_with_cancel(&self.tools, call, commands, queued, events)
                                         .await?
                                 }
                                 Approval::Deny(_) => ToolExecution::Done(ToolOutcome {
@@ -1700,18 +1728,37 @@ async fn execute_with_cancel(
     call: &ToolCall,
     commands: &mut Receiver<UserCommand>,
     queued: &mut VecDeque<UserCommand>,
+    events: &Sender<AgentEvent>,
 ) -> Result<ToolExecution, AgentError> {
     if call.name != "exec" {
         return Ok(ToolExecution::Done(tools.execute(call).await));
     }
+    // Forward incremental exec output to the client while the command runs;
+    // the sender drops when the execution future finishes, ending the task.
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let forwarder = tokio::spawn({
+        let id = call.id.clone();
+        let events = events.clone();
+        async move {
+            while let Some(chunk) = progress_rx.recv().await {
+                if events
+                    .send(AgentEvent::ToolOutput { id: id.clone(), chunk })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
     // Pin the execution future across loop iterations: re-creating it inside
     // `select!` would abort and restart the running command on each new
     // command, duplicating side effects.
-    let mut execution = Box::pin(tools.execute(call));
-    loop {
+    let mut execution = Box::pin(tools.execute_with_progress(call, progress_tx));
+    let outcome = loop {
         tokio::select! {
             biased;
-            outcome = &mut execution => return Ok(ToolExecution::Done(outcome)),
+            outcome = &mut execution => break outcome,
             command = commands.recv() => {
                 match command {
                     Some(UserCommand::Cancel) => return Ok(ToolExecution::Cancelled),
@@ -1721,7 +1768,9 @@ async fn execute_with_cancel(
                 }
             }
         }
-    }
+    };
+    let _ = forwarder.await;
+    Ok(ToolExecution::Done(outcome))
 }
 #[cfg(test)]
 mod tests {
@@ -1943,7 +1992,7 @@ mod tests {
             .unwrap();
         let seen = until_done(&mut events).await;
 
-        assert!(has_tool_result(&seen, "two", false));
+        assert!(has_tool_result(&seen, "a.txt · lines 2-2 of 2\n2 | two", false));
         assert!(seen
             .iter()
             .any(|event| matches!(event, AgentEvent::TokenStream(text) if text == "done")));
@@ -2415,7 +2464,7 @@ mod tests {
     async fn compact_resets_context_but_keeps_system_and_session_replay() {
         let dir = TestDir::new();
         let manager = SessionManager::new(dir.path());
-        let session = manager.create().unwrap();
+        let session = manager.create();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let provider = SummaryProvider {
             requests: requests.clone(),
@@ -2508,6 +2557,74 @@ mod tests {
         let (event_tx, events) = mpsc::channel(32);
         let task = tokio::spawn(agent.run(command_rx, event_tx));
         (commands, events, task)
+    }
+
+    /// Emits a thinking delta, then dies with a transport error. Once the
+    /// conversation contains the recovery prompt it completes normally, so a
+    /// turn can only finish without an error if the partial reply was kept
+    /// and continued rather than replayed from scratch.
+    struct DropAfterThinking;
+
+    impl LlmProvider for DropAfterThinking {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+
+        fn model(&self) -> &str {
+            "flaky"
+        }
+
+        fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a> {
+            let resumed = request.messages.iter().any(|message| {
+                message.role == Role::User
+                    && message
+                        .content
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("cut off by a transient provider error")
+            });
+            let events: Vec<Result<LlmEvent, LlmError>> = if resumed {
+                vec![Ok(LlmEvent::Delta("done".into())), Ok(LlmEvent::Done)]
+            } else {
+                vec![
+                    Ok(LlmEvent::Thinking("plan: step 1 reads a.rs".into())),
+                    Err(LlmError::Transport("connection reset".into())),
+                ]
+            };
+            Box::pin(async move {
+                let output: LlmStream = Box::pin(stream::iter(events));
+                Ok(output)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_with_thinking_continues_instead_of_replanning() {
+        let dir = TestDir::new();
+        let (commands, mut events, task) = spawn_with_provider(
+            Arc::new(DropAfterThinking),
+            &dir,
+            PermissionMode::Ask,
+        );
+
+        commands
+            .send(UserCommand::Prompt("do the work".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TokenStream(text) if text == "done")));
+        assert!(seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Thinking(text) if text.contains("plan: step 1"))));
+        assert!(!seen
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error(_))));
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        let _ = task.await;
     }
 
     #[tokio::test]

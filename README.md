@@ -21,9 +21,9 @@ The four required event kinds are present; the extra lifecycle events make a min
 
 Only three tools are registered, with deliberately compressed schemas:
 
-- `read_lines(path, start, end)` reads a 1-based inclusive range (max 400 lines).
+- `read(path, start, end)` reads a 1-based inclusive line range (default: 200 lines from `start`, max 400 per call). Every output line is prefixed with its true file line number and a header names the range and file length, so partial reads stay anchored; truncated output names the next range. Comment lines are hidden by default to save tokens — pass `include_comment: true` to see them. `read_lines` is still accepted as an alias for resumed sessions.
 - `patch_file(path, search, replace)` replaces exactly one unique exact match.
-- `exec(cmd)` runs in the workspace with a 30 s timeout and capped output.
+- `exec(cmd)` runs in the workspace with capped output, a per-call `timeout` (1-120 s, default 30) and optional `persistent: true`: a long-lived shell whose working directory and exported variables survive between calls. Incremental output is streamed to the client while a command runs.
 
 Paths are canonicalized and confined to the workspace. `patch_file` and `exec` emit `ApprovalRequired` unless auto-approval is enabled. `read_lines` is read-only and does not ask.
 
@@ -44,7 +44,9 @@ Paths are canonicalized and confined to the workspace. `patch_file` and `exec` e
 
 ## Sessions and compaction
 
-Every session is appended line by line to `.pithgrid/sessions/<id>.jsonl` as JSON records. After the first turn the model writes a short session title, stored as a `title` record and shown in `/sessions` and the TUI header. `pithgrid --resume` loads the newest transcript, filters the old system message, and rebuilds the system prompt plus repo map for the current workspace.
+When a provider stream dies mid-reply (transient network or API failure), the partial reply is kept in the transcript — including any reasoning the model had already produced — and the model is asked to continue from the exact next unfinished action, so a plan formed before the drop is not rebuilt from scratch. If nothing was received, the same request is replayed.
+
+Every session is appended line by line to `<data>/sessions/<workspace-hash>/<id>.jsonl` as JSON records, where `<data>` is `$PITHGRID_HOME`, `$XDG_DATA_HOME/pithgrid` or `~/.local/share/pithgrid`. Nothing is written until the first prompt is sent, so `/new` never leaves empty session files. After the first turn the model writes a short session title, stored as a `title` record and shown in `/sessions` and the TUI header. `pithgrid --resume` loads the newest transcript, filters the old system message, and rebuilds the system prompt plus repo map for the current workspace.
 
 `/compact` (or `UserCommand::Compact`) asks the model for a concise technical summary of the whole transcript, replaces the conversation with that summary, and keeps the system message/repo map intact. A `compact` record is appended to the session, so replay applies the same reset. Token usage and cache costs for the summary request are reported through the normal `CostUpdate` event.
 
@@ -57,7 +59,7 @@ cargo install --path .
 pithgrid
 ```
 
-Without a connected provider `pithgrid` starts idle; `/model` connects Claude, ChatGPT, Gemini or a local OpenAI-compatible endpoint from inside the TUI. A connected provider, model, base URL, thinking effort and API key are saved to `.pithgrid/provider.json` and restored on the next launch. On Linux/macOS that file is created with mode `0600`; `.pithgrid/` is git-ignored. A saved `.pithgrid/provider.json` takes precedence over the environment variables below.
+Without a connected provider `pithgrid` starts idle; `/model` connects Claude, ChatGPT, Gemini or a local OpenAI-compatible endpoint from inside the TUI. A connected provider, model, base URL, thinking effort and API key are saved to the global data directory (`$PITHGRID_HOME`, `$XDG_DATA_HOME/pithgrid` or `~/.local/share/pithgrid`) as `provider.json` and restored on the next launch, shared across workspaces. On Linux/macOS that file is created with mode `0600`. A legacy per-workspace `.pithgrid/provider.json` is migrated automatically; old `.pithgrid/sessions` transcripts stay resumable.
 
 Assistant replies render markdown (fenced code, headings, lists, quotes and inline code/emphasis). In ask mode the approval prompt is not a modal: it appears directly above the composer and is driven by the arrow keys, with Approve, Approve for this session, Deny and Deny for a reason (the reason is returned to the model).
 

@@ -14,8 +14,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     app::{
-        approval_preview, App, ClickAction, ClickTarget, FooterTone, ModelModal, Overlay,
-        PRODUCT_NAME, SHORTCUTS, SLASH_COMMANDS, ACCENT,
+        approval_preview, effort_color, App, ClickAction, ClickTarget, FooterTone, ModelModal,
+        Overlay, PRODUCT_NAME, SHORTCUTS, SLASH_COMMANDS, ACCENT,
     },
     input::InputEditor,
     providers::ProviderKind,
@@ -741,82 +741,153 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
-    render_title(frame, chunks[0], "Sessions");
+    let count = modal.entries.len();
+    render_title(
+        frame,
+        chunks[0],
+        &if count == 0 {
+            "Sessions".to_string()
+        } else {
+            format!("Sessions — {count} in this workspace")
+        },
+    );
     let list_height = chunks[1].height as usize;
     let start = modal.selected.saturating_sub(list_height.saturating_sub(1) / 2);
-    let lines: Vec<Line<'_>> = if modal.entries.is_empty() {
-        vec![Line::from(Span::styled("No saved sessions.", Style::default().fg(DIM)))]
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if modal.entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No saved sessions yet. Chats are recorded once you send a prompt.",
+            Style::default().fg(DIM),
+        )));
     } else {
-        modal
+        // Two rows per entry: title, then id · message count · age.
+        for (index, entry) in modal
             .entries
             .iter()
             .enumerate()
             .skip(start)
-            .take(list_height.max(1))
-            .map(|(index, entry)| {
-                Line::from(vec![
-                    Span::styled(
-                        if index == modal.selected { "› " } else { "  " },
-                        Style::default().fg(ACCENT),
-                    ),
-                    Span::styled(
-                        entry
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| "untitled session".to_string()),
-                        Style::default()
-                            .fg(if index == modal.selected { ACCENT } else { TEXT })
-                            .add_modifier(if index == modal.selected {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    ),
-                    Span::styled(
-                        format!("  {}", entry.id),
-                        Style::default().fg(DIM),
-                    ),
-                ])
-            })
-            .collect()
-    };
+            .take(list_height.saturating_sub(1) / 2)
+        {
+            let is_selected = index == modal.selected;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if is_selected { "› " } else { "  " },
+                    Style::default().fg(ACCENT),
+                ),
+                Span::styled(
+                    entry
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "untitled session".to_string()),
+                    Style::default()
+                        .fg(if is_selected { ACCENT } else { TEXT })
+                        .add_modifier(if is_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    {} · {} message{} · {}",
+                    entry.id,
+                    entry.messages,
+                    if entry.messages == 1 { "" } else { "s" },
+                    session_age(&entry.id),
+                ),
+                Style::default().fg(DIM),
+            )));
+        }
+    }
     frame.render_widget(Paragraph::new(lines), chunks[1]);
-    push_list_targets(app, chunks[1], start, modal.entries.len(), ClickAction::Session);
+    // Click targets line up with the title rows (every second line).
+    let rows: Vec<usize> = (start..count).step_by(2).collect();
+    for (row, index) in rows.into_iter().enumerate() {
+        let y = chunks[1].y + row as u16;
+        app.click_targets.push(ClickTarget {
+            rect: Rect { x: chunks[1].x, y, width: chunks[1].width, height: 2 },
+            action: ClickAction::Session(index),
+        });
+    }
     render_footer_line(frame, chunks[2], "↑/↓ select · Enter resume · Esc close");
 }
 
+/// Human age of a session, parsed from the millisecond timestamp in its id.
+fn session_age(id: &str) -> String {
+    let Some(millis) = id.get(..13).and_then(|prefix| prefix.parse::<u64>().ok()) else {
+        return "older".to_string();
+    };
+    let Some(created) = std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis)) else {
+        return "older".to_string();
+    };
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(created)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    match elapsed {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", elapsed / 60),
+        3600..=86_399 => format!("{}h ago", elapsed / 3600),
+        86_400..=2_591_999 => format!("{}d ago", elapsed / 86_400),
+        _ => format!("{}mo ago", elapsed / 2_592_000),
+    }
+}
+
 fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
+    use pithgrid_core::ThinkingEffort;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
     render_title(frame, chunks[0], "Thinking effort");
-    render_tabs(frame, chunks[1], &["Auto", "Low", "Medium", "High"], selected.min(3));
-    let options = [
-        ("Auto", "Keep the provider default"),
-        ("Low", "Low reasoning budget"),
-        ("Medium", "Balanced reasoning budget"),
-        ("High", "High reasoning budget"),
+    // The same color scale as the composer status row, so each effort level
+    // reads identically everywhere.
+    let efforts: [(Option<ThinkingEffort>, &str, &str); 4] = [
+        (None, "Auto", "Keep the provider default"),
+        (Some(ThinkingEffort::Low), "Low", "Low reasoning budget"),
+        (Some(ThinkingEffort::Medium), "Medium", "Balanced reasoning budget"),
+        (Some(ThinkingEffort::High), "High", "High reasoning budget"),
     ];
-    let lines: Vec<Line<'_>> = options
+    let mut tabs = Vec::new();
+    for (index, (_, name, _)) in efforts.iter().enumerate() {
+        if index > 0 {
+            tabs.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+        }
+        tabs.push(Span::styled(
+            *name,
+            Style::default()
+                .fg(effort_color(efforts[index].0))
+                .add_modifier(if index == selected { Modifier::BOLD } else { Modifier::empty() }),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[1]);
+    let lines: Vec<Line<'_>> = efforts
         .iter()
         .enumerate()
-        .map(|(index, (name, description))| {
+        .map(|(index, (effort, name, description))| {
+            let mut name_style = Style::default()
+                .fg(effort_color(*effort))
+                .add_modifier(if index == selected {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+            if index == selected {
+                name_style = name_style.add_modifier(Modifier::UNDERLINED);
+            }
             Line::from(vec![
                 Span::styled(
                     if index == selected { "› " } else { "  " },
                     Style::default().fg(ACCENT),
                 ),
-                Span::styled(
-                    format!("{name:<10}"),
-                    Style::default().fg(if index == selected { ACCENT } else { TEXT }),
-                ),
+                Span::styled(format!("{name:<10}"), name_style),
                 Span::styled(*description, Style::default().fg(DIM)),
             ])
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), chunks[2]);
-    push_list_targets(app, chunks[2], 0, options.len(), ClickAction::Thinking);
+    push_list_targets(app, chunks[2], 0, efforts.len(), ClickAction::Thinking);
     render_footer_line(frame, chunks[3], "↑/↓ select · Enter apply · Esc close");
 }
 

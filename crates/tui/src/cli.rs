@@ -97,7 +97,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // A saved provider.json wins over ambient environment variables: the
     // user's explicit /model choice must survive launches where the shell
     // exports a default API key.
-    let mut connection = Connection::load(&workspace).or_else(|| Connection::from_env());
+    let mut connection = Connection::load_global(&workspace).or_else(|| Connection::from_env());
     let mut connection_notice: Option<String> = None;
     let provider: Arc<dyn LlmProvider> = match &connection {
         Some(current) => match current.provider() {
@@ -137,7 +137,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (session, history, session_notice) = if options.session {
-        let manager = SessionManager::new(&workspace);
+        let manager = SessionManager::for_workspace(&workspace);
         if options.resume {
             match manager.latest_with_messages()? {
                 Some((session, messages)) => {
@@ -149,13 +149,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     (Some(session), messages, notice)
                 }
                 None => {
-                    let session = manager.create()?;
+                    let session = manager.create();
                     let notice = format!("no previous session; started {}", session.id());
                     (Some(session), Vec::new(), notice)
                 }
             }
         } else {
-            let session = manager.create()?;
+            let session = manager.create();
             let notice = format!("started session {}", session.id());
             (Some(session), Vec::new(), notice)
         }
@@ -473,7 +473,7 @@ async fn submit_command(
         "/thinking" | "/effort" => app.open_thinking(),
         "/update" => start_update(app, runtime, update_tx),
         "/sessions" => {
-            let manager = SessionManager::new(&runtime.workspace);
+            let manager = SessionManager::for_workspace(&runtime.workspace);
             let mut entries = manager.summaries()?;
             entries.reverse();
             app.open_sessions(entries);
@@ -527,7 +527,7 @@ async fn new_session(
     runtime: &mut Runtime,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session = if runtime.sessions_enabled {
-        Some(SessionManager::new(&runtime.workspace).create()?)
+        Some(SessionManager::for_workspace(&runtime.workspace).create())
     } else {
         None
     };
@@ -547,7 +547,7 @@ async fn resume_session(
     runtime: &mut Runtime,
     id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let manager = SessionManager::new(&runtime.workspace);
+    let manager = SessionManager::for_workspace(&runtime.workspace);
     let session = manager
         .list()?
         .into_iter()
@@ -613,7 +613,7 @@ async fn switch_provider(
     if preserve_chat {
         return Ok(());
     }
-    if let Err(error) = saved.save(&runtime.workspace) {
+    if let Err(error) = saved.save_global() {
         app.set_footer(
             format!("provider connected, but could not be saved: {error}"),
             FooterTone::Error,
@@ -802,13 +802,13 @@ fn print_help() {
                        unasked, commands are approved), auto (approver agent,\n\
                        falls back to ask), yolo (everything unasked)\n\
          --yes         shorthand for --mode yolo\n\
-         --resume      load the newest .pithgrid/sessions/*.jsonl transcript\n\
+         --resume      load the newest session transcript for this workspace\n\
          --no-session  disable transcript recording\n\
          \n\
          Without a connected provider PithGrid starts idle; use /model inside\n\
          the TUI to connect Claude, ChatGPT, Gemini or a local\n\
          OpenAI-compatible endpoint. The choice is saved in\n\
-         .pithgrid/provider.json and restored on the next launch.\n\
+         the global data directory and restored on the next launch.\n\
          \n\
          env: PITHGRID_PROVIDER=openai|anthropic|gemini\n\
               OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY\n\

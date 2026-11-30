@@ -321,9 +321,9 @@ pub async fn run_detached(
 
 fn specs(readonly: bool) -> Vec<ToolSpec> {
     if readonly {
-        ToolRegistry::specs_for(&["read_lines", "exec"])
+        ToolRegistry::specs_for(&["read", "exec"])
     } else {
-        ToolRegistry::specs_for(&["read_lines", "exec", "patch_file"])
+        ToolRegistry::specs_for(&["read", "exec", "patch_file"])
     }
 }
 

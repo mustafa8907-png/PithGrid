@@ -163,7 +163,7 @@ impl Default for ContextPruner {
 impl ToolTrace {
     fn summary(&self) -> String {
         match self.name.as_str() {
-            "read_lines" => {
+            "read" | "read_lines" => {
                 let path = string_argument(&self.arguments, "path")
                     .map(|value| compact(value, 80))
                     .unwrap_or_else(|| "?".to_string());
@@ -173,7 +173,7 @@ impl ToolTrace {
                 let end = integer_argument(&self.arguments, "end")
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "?".to_string());
-                format!("[Pruned: read_lines {path}:{start}-{end}]")
+                format!("[Pruned: {} {path}:{start}-{end}]", self.name)
             }
             "patch_file" => {
                 let path = string_argument(&self.arguments, "path")
@@ -198,7 +198,7 @@ impl ToolTrace {
 
 fn dedupe_key(name: &str, arguments: &Value) -> Option<String> {
     match name {
-        "read_lines" => string_argument(arguments, "path")
+        "read" | "read_lines" => string_argument(arguments, "path")
             .map(|path| format!("read:{}", path.replace('\\', "/"))),
         "exec" => string_argument(arguments, "cmd").map(|command| format!("exec:{command}")),
         _ => None,

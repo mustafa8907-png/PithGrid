@@ -21,9 +21,27 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(8);
     let mut lines = Vec::new();
     let mut fence: Option<char> = None;
+    let source: Vec<&str> = text.split('\n').collect();
+    let mut index = 0;
 
-    for raw in text.split('\n') {
+    while index < source.len() {
+        let raw = source[index];
         let trimmed = raw.trim_start();
+
+        // GitHub-style tables: a header row followed by a `| --- |` separator.
+        if is_table_row(trimmed)
+            && source
+                .get(index + 1)
+                .is_some_and(|next| is_table_separator(next.trim_start()))
+        {
+            let mut rows = Vec::new();
+            while index < source.len() && is_table_row(source[index].trim_start()) {
+                rows.push(parse_table_row(source[index].trim_start()));
+                index += 1;
+            }
+            push_table(&mut lines, &rows, width);
+            continue;
+        }
 
         if let Some(marker) = fence {
             if is_fence(trimmed, marker) {
@@ -32,6 +50,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             } else {
                 push_code_line(&mut lines, raw, width);
             }
+            index += 1;
             continue;
         }
 
@@ -48,11 +67,13 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 format!("╭─ {label}"),
                 Style::default().fg(DIM),
             )));
+            index += 1;
             continue;
         }
 
         if trimmed.is_empty() {
             lines.push(Line::from(""));
+            index += 1;
             continue;
         }
 
@@ -68,6 +89,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 )],
                 width,
             ));
+            index += 1;
             continue;
         }
 
@@ -76,6 +98,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 "─".repeat(width.min(48)),
                 Style::default().fg(DIM),
             )));
+            index += 1;
             continue;
         }
 
@@ -85,6 +108,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             for line in wrap_spans(spans, width.saturating_sub(2)) {
                 lines.push(prepend(line, "│ ", Style::default().fg(DIM)));
             }
+            index += 1;
             continue;
         }
 
@@ -102,14 +126,127 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 };
                 lines.push(prepend(line, &prefix, Style::default().fg(ACCENT)));
             }
+            index += 1;
             continue;
         }
 
         let spans = inline_spans(trimmed, Style::default().fg(TEXT));
         lines.extend(wrap_spans(spans, width));
+        index += 1;
     }
 
     lines
+}
+
+/// A raw markdown table row: leading and trailing `|` with `|`-separated cells.
+fn is_table_row(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2
+}
+
+/// A separator row like `| --- | :---: |`; every cell is dashes with optional colons.
+fn is_table_separator(trimmed: &str) -> bool {
+    is_table_row(trimmed)
+        && parse_table_row(trimmed)
+            .iter()
+            .all(|cell| {
+                let cell = cell.trim();
+                !cell.is_empty()
+                    && cell
+                        .chars()
+                        .all(|character| matches!(character, '-' | ':' | ' '))
+            })
+}
+
+/// Splits a table row into cells, dropping the outer delimiters.
+fn parse_table_row(row: &str) -> Vec<String> {
+    let body = row
+        .strip_prefix('|')
+        .and_then(|rest| rest.strip_suffix('|'))
+        .unwrap_or(row);
+    // Minimal escape support so literal pipes (`\|`) survive the split.
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut escaped = false;
+    for character in body.chars() {
+        if escaped {
+            if character != '|' {
+                cell.push('\\');
+            }
+            cell.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '|' {
+            cells.push(std::mem::take(&mut cell));
+        } else {
+            cell.push(character);
+        }
+    }
+    if escaped {
+        cell.push('\\');
+    }
+    cells.push(cell);
+    cells
+        .into_iter()
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+/// Renders an aligned table: bold accent header, dim rule, padded body cells.
+fn push_table(lines: &mut Vec<Line<'static>>, rows: &[Vec<String>], width: usize) {
+    let Some(header) = rows.first() else {
+        return;
+    };
+    let columns = header.len().max(1);
+    let mut widths = vec![0usize; columns];
+    for row in rows {
+        for (column, cell) in row.iter().enumerate().take(columns) {
+            widths[column] = widths[column].max(UnicodeWidthStr::width(cell.as_str()));
+        }
+    }
+    // Shrink over-wide columns proportionally so the table fits the pane.
+    let gutters = columns.saturating_sub(1).saturating_mul(2) + 2;
+    let budget = width.saturating_sub(gutters).max(1);
+    let total: usize = widths.iter().sum();
+    if total > budget {
+        let scale = budget as f32 / total as f32;
+        for column in widths.iter_mut() {
+            *column = ((*column as f32 * scale).floor() as usize).max(1);
+        }
+    }
+
+    let push_row = |lines: &mut Vec<Line<'static>>, row: &[String], style: Style| {
+        let mut spans = Vec::new();
+        spans.push(Span::styled("  ", Style::default().fg(DIM)));
+        for column in 0..columns {
+            if column > 0 {
+                spans.push(Span::styled("  ", Style::default().fg(DIM)));
+            }
+            let cell = row.get(column).map(String::as_str).unwrap_or("");
+            let mut text = String::new();
+            let mut used = 0usize;
+            for character in cell.chars() {
+                let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+                if used + character_width > widths[column] {
+                    break;
+                }
+                text.push(character);
+                used += character_width;
+            }
+            for _ in used..widths[column] {
+                text.push(' ');
+            }
+            spans.push(Span::styled(text, style));
+        }
+        lines.push(Line::from(spans));
+    };
+
+    push_row(lines, header, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let rule: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
+    push_row(lines, &rule, Style::default().fg(DIM));
+    for row in rows.iter().skip(1) {
+        push_row(lines, row, Style::default().fg(TEXT));
+    }
 }
 
 fn is_fence(trimmed: &str, marker: char) -> bool {
@@ -174,6 +311,29 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
     let mut index = 0;
 
     while index < characters.len() {
+        // Bare URLs (https://…) become underlined links like [label](url).
+        if characters[index] == 'h'
+            && matches!(
+                characters.get(index..).map(|slice| slice.iter().take(8).collect::<String>()),
+                Some(prefix) if prefix.starts_with("http://") || prefix.starts_with("https://")
+            )
+        {
+            let end = index
+                + characters[index..]
+                    .iter()
+                    .position(|character| character.is_whitespace() || *character == ')')
+                    .unwrap_or(characters.len() - index);
+            flush(&mut buffer, base, &mut spans);
+            let url: String = characters[index..end].iter().collect();
+            let url = url.trim_end_matches(['.', ',', ';']).to_string();
+            spans.push(Span::styled(
+                url.clone(),
+                Style::default().fg(LINK).add_modifier(Modifier::UNDERLINED),
+            ));
+            index += url.chars().count();
+            continue;
+        }
+
         if characters[index] == '`' {
             if let Some(end) = find_char(&characters, index + 1, '`') {
                 flush(&mut buffer, base, &mut spans);
@@ -419,6 +579,36 @@ mod tests {
         assert!(spans
             .iter()
             .any(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+    }
+
+    #[test]
+    fn renders_aligned_tables_with_header_rule() {
+        let lines = render(
+            "| Tool | Use |\n| --- | --- |\n| read | reads file slices |\n| exec | runs commands |",
+            60,
+        );
+        let text = plain(&lines);
+        // Header, dim rule and both body rows survive.
+        assert!(text.iter().any(|line| line.contains("Tool") && line.contains("Use")));
+        assert!(text.iter().any(|line| line.contains("read") && line.contains("reads file slices")));
+        assert!(text.iter().any(|line| line.contains("exec") && line.contains("runs commands")));
+        // Rule row is made of dashes.
+        assert!(text.iter().any(|line| line.contains("--")));
+        // Column padding keeps rows equal width.
+        let body: Vec<&String> = text.iter().skip(1).collect();
+        assert!(body.windows(2).all(|pair| pair[0].width() == pair[1].width()));
+    }
+
+    #[test]
+    fn renders_bare_urls_as_underlined_links() {
+        let spans = inline_spans("see https://example.com/docs now", Style::default());
+        let joined: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(joined, "see https://example.com/docs now");
+        let link = spans
+            .iter()
+            .find(|span| span.content.contains("example.com"))
+            .unwrap();
+        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]

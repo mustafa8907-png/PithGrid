@@ -21,6 +21,9 @@ pub enum AgentEvent {
         output: String,
         is_error: bool,
     },
+    /// Incremental output from a still-running `exec` tool call, so the UI
+    /// can show progress before the final `ToolResult` arrives.
+    ToolOutput { id: String, chunk: String },
     /// Token usage and cost for the latest model request and session.
     CostUpdate(CostUpdate),
     /// The agent paused and needs `UserCommand::Approve` with this id.

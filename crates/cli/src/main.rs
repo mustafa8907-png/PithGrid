@@ -61,7 +61,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (session, history) = if options.session {
-        let manager = SessionManager::new(&workspace);
+        let manager = SessionManager::for_workspace(&workspace);
         if options.resume {
             match manager.latest_with_messages()? {
                 Some((session, messages)) => {
@@ -74,7 +74,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     (Some(session), messages)
                 }
                 None => {
-                    let session = manager.create()?;
+                    let session = manager.create();
                     println!(
                         "no previous session; started {} <- {}",
                         session.id(),
@@ -84,7 +84,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         } else {
-            let session = manager.create()?;
+            let session = manager.create();
             println!(
                 "session {} <- {}",
                 session.id(),
@@ -267,6 +267,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         io::stdout().flush()?;
                         streamed = true;
                     }
+                    AgentEvent::ToolOutput { chunk, .. } => {
+                        print!("{chunk}");
+                        io::stdout().flush()?;
+                    }
                     AgentEvent::ToolCall { name, arguments, .. } => {
                         end_stream(&mut streamed);
                         println!("[tool] {name} {}", compact_json(&arguments));
@@ -395,7 +399,7 @@ fn print_help() {
                        unasked, commands are approved), auto (approver agent,\n\
                        falls back to ask), yolo (everything unasked)\n\
          --yes         shorthand for --mode yolo\n\
-         --resume      load the newest .pithgrid/sessions/*.jsonl transcript\n\
+         --resume      load the newest session transcript for this workspace\n\
          --no-session  disable transcript recording\n\
          \n\
          env: PITHGRID_PROVIDER=openai|anthropic|gemini\n\
