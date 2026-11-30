@@ -39,6 +39,9 @@ pub const DEFAULT_MAX_STEPS: usize = 100;
 pub const DEFAULT_LLM_RETRIES: usize = 10;
 const RETRY_BASE_DELAY_MS: u64 = 400;
 const RETRY_MAX_DELAY_MS: u64 = 4_000;
+/// Floor for rate-limit (429) retries; providers need more room than
+/// transient blips, so rapid-fire requests do not keep tripping the limit.
+const RETRY_RATE_LIMIT_DELAY_MS: u64 = 15_000;
 /// Sent to the model when a stream dies after partial output so the turn
 /// continues instead of ending at a provider glitch. The partial reply,
 /// including any reasoning, is preserved in the transcript above this
@@ -533,7 +536,24 @@ impl Agent {
                                 )),
                             )
                             .await?;
-                            match retry_backoff(attempts - 1, commands, queued).await? {
+                            // Rate limits get the server-suggested wait (or a
+                            // longer floor) so rapid retries stop tripping 429.
+                            let wait = if error.retry_after().is_some() || {
+                                let message = error.to_string().to_ascii_lowercase();
+                                message.contains("429") || message.contains("too many requests")
+                            } {
+                                error
+                                    .retry_after()
+                                    .unwrap_or(Duration::from_millis(RETRY_RATE_LIMIT_DELAY_MS))
+                            } else {
+                                Duration::ZERO
+                            };
+                            let result = if wait.is_zero() {
+                                retry_backoff(attempts - 1, commands, queued).await?
+                            } else {
+                                retry_delay(wait, commands, queued).await?
+                            };
+                            match result {
                                 RetryWait::Elapsed => {}
                                 RetryWait::Cancel => {
                                     emit(events, AgentEvent::TurnDone).await?;
@@ -1586,6 +1606,15 @@ async fn retry_backoff(
             .saturating_mul(1u64 << attempt.min(4))
             .min(RETRY_MAX_DELAY_MS),
     );
+    retry_delay(delay, commands, queued).await
+}
+
+/// Waits `delay` before a retry while still honoring cancel/quit commands.
+async fn retry_delay(
+    delay: Duration,
+    commands: &mut Receiver<UserCommand>,
+    queued: &mut VecDeque<UserCommand>,
+) -> Result<RetryWait, AgentError> {
     let deadline = Instant::now() + delay;
     loop {
         tokio::select! {

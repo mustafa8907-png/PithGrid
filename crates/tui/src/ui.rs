@@ -26,6 +26,7 @@ use crate::{
 const DIM: Color = Color::DarkGray;
 const TEXT: Color = Color::Reset;
 const BLUE: Color = Color::Rgb(88, 166, 255);
+const LIGHT_BLUE: Color = Color::Rgb(125, 199, 255);
 const YELLOW: Color = Color::Rgb(210, 153, 34);
 const RED: Color = Color::Rgb(248, 81, 73);
 
@@ -491,6 +492,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let modal = if model_picker {
         Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) }
     } else {
+        let percent_x = if matches!(overlay.as_ref(), Some(Overlay::Sessions(_))) { 90 } else { 76 };
         let inner_lines = match overlay.as_ref() {
             Some(Overlay::Models(ModelModal::Providers { .. })) => 16,
             Some(Overlay::Models(ModelModal::ProviderName { .. })) => 8,
@@ -499,13 +501,13 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Models(ModelModal::Loading { .. })) => 8,
             Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => 5,
             Some(Overlay::Models(ModelModal::Models { manual: true, error, .. })) => if error.is_some() { 9 } else { 8 },
-            Some(Overlay::Sessions(modal)) => modal.entries.len().min(12).max(1) as u16 + 4,
-            Some(Overlay::Thinking(_)) => 9,
+            Some(Overlay::Sessions(modal)) => modal.entries.len().min(30).max(1) as u16 * 2 + 4,
+            Some(Overlay::Thinking(_)) => 10,
             Some(Overlay::Shortcuts) => SHORTCUTS.len() as u16 + 4,
             Some(Overlay::Inspector(_)) => app.render_inspector(60).len().min(18).max(1) as u16 + 4,
             None => 5,
         };
-        centered_rect(area, 76, inner_lines)
+        centered_rect(area, percent_x, inner_lines)
     };
     app.modal_area = modal;
     frame.render_widget(Clear, modal);
@@ -838,7 +840,7 @@ fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: u
     use pithgrid_core::ThinkingEffort;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
     render_title(frame, chunks[0], "Thinking effort");
     // The same color scale as the composer status row, so each effort level
@@ -849,19 +851,6 @@ fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: u
         (Some(ThinkingEffort::Medium), "Medium", "Balanced reasoning budget"),
         (Some(ThinkingEffort::High), "High", "High reasoning budget"),
     ];
-    let mut tabs = Vec::new();
-    for (index, (_, name, _)) in efforts.iter().enumerate() {
-        if index > 0 {
-            tabs.push(Span::styled("  ·  ", Style::default().fg(DIM)));
-        }
-        tabs.push(Span::styled(
-            *name,
-            Style::default()
-                .fg(effort_color(efforts[index].0))
-                .add_modifier(if index == selected { Modifier::BOLD } else { Modifier::empty() }),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[1]);
     let lines: Vec<Line<'_>> = efforts
         .iter()
         .enumerate()
@@ -886,9 +875,9 @@ fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: u
             ])
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), chunks[2]);
-    push_list_targets(app, chunks[2], 0, efforts.len(), ClickAction::Thinking);
-    render_footer_line(frame, chunks[3], "↑/↓ select · Enter apply · Esc close");
+    frame.render_widget(Paragraph::new(lines), chunks[1]);
+    push_list_targets(app, chunks[1], 0, efforts.len(), ClickAction::Thinking);
+    render_footer_line(frame, chunks[2], "↑/↓ select · Enter apply · Esc close");
 }
 
 fn render_inspector(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
@@ -1012,7 +1001,7 @@ fn render_approval_inline(
     frame.render_widget(
         Paragraph::new(truncate_with_ellipsis(&title, area.width as usize)).style(
             Style::default()
-                .fg(YELLOW)
+                .fg(LIGHT_BLUE)
                 .add_modifier(Modifier::BOLD),
         ),
         Rect { height: 1, ..area },
@@ -1084,7 +1073,7 @@ fn render_approval_inline(
         let text = format!("{marker}{label}");
         let style = if selected {
             Style::default()
-                .fg(YELLOW)
+                .fg(LIGHT_BLUE)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(TEXT)

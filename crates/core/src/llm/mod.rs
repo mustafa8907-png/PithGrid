@@ -221,6 +221,33 @@ impl LlmError {
             }
         }
     }
+
+    /// Server-suggested wait before retrying, parsed from a 429 response.
+    ///
+    /// Providers return `Retry-After` (seconds) or embed a wait in the body;
+    /// honoring it avoids hammering the API and losing more turns.
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        let message = match self {
+            Self::Api(message) => message,
+            _ => return None,
+        };
+        let lower = message.to_ascii_lowercase();
+        if !lower.contains("429") && !lower.contains("too many requests") && !lower.contains("rate limit") {
+            return None;
+        }
+        // Prefer an explicit `retry-after: N` mention in the error text.
+        if let Some(rest) = lower.split_once("retry-after").map(|(_, rest)| rest) {
+            let seconds: String = rest
+                .chars()
+                .skip_while(|character| !character.is_ascii_digit())
+                .take_while(|character| character.is_ascii_digit())
+                .collect();
+            if let Ok(seconds) = seconds.parse::<u64>() {
+                return Some(std::time::Duration::from_secs(seconds.min(120)));
+            }
+        }
+        None
+    }
 }
 
 /// Object-safe provider boundary. Add Anthropic, Gemini or Ollama by
