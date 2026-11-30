@@ -6,7 +6,7 @@ use std::{
 
 use pithgrid_core::{
     Agent, AgentConfig, AgentEvent, LlmProvider, PermissionMode, Pricing, SessionManager,
-    UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
+    UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -43,6 +43,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     config.mode = options.mode;
     config.max_steps = env_usize("PITHGRID_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
     config.llm_retries = env_usize("PITHGRID_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
+    config.retry_delay_ms = env_u64("PITHGRID_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY_MS)?;
     config.prune_after_turns = env_usize(
         "PITHGRID_PRUNE_AFTER_TURNS",
         config.prune_after_turns,
@@ -415,6 +416,16 @@ fn print_help() {
          \n\
          commands: /help, /compact, /quit; approvals: y = allow, n = deny"
     );
+}
+
+fn env_u64(name: &str, default: u64) -> Result<u64, String> {
+    let Some(value) = env::var(name).ok() else {
+        return Ok(default);
+    };
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("{name} must be a non-negative integer"))
 }
 
 fn env_usize(name: &str, default: usize) -> Result<usize, String> {

@@ -39,9 +39,9 @@ pub const DEFAULT_MAX_STEPS: usize = 100;
 pub const DEFAULT_LLM_RETRIES: usize = 10;
 const RETRY_BASE_DELAY_MS: u64 = 400;
 const RETRY_MAX_DELAY_MS: u64 = 4_000;
-/// Floor for rate-limit (429) retries; providers need more room than
-/// transient blips, so rapid-fire requests do not keep tripping the limit.
-const RETRY_RATE_LIMIT_DELAY_MS: u64 = 15_000;
+/// Quiet wait before each LLM-error retry; retries reconnect silently
+/// without surfacing anything to the UI.
+pub const DEFAULT_RETRY_DELAY_MS: u64 = 15_000;
 /// Sent to the model when a stream dies after partial output so the turn
 /// continues instead of ending at a provider glitch. The partial reply,
 /// including any reasoning, is preserved in the transcript above this
@@ -82,6 +82,8 @@ pub struct AgentConfig {
     pub max_steps: usize,
     /// How many times a transient provider failure is retried per step.
     pub llm_retries: usize,
+    /// Quiet wait before each LLM-error retry; zero falls back to backoff.
+    pub retry_delay_ms: u64,
     pub pricing: Pricing,
     /// Raw tool output is kept for this many completed turns before aging out.
     pub prune_after_turns: usize,
@@ -98,6 +100,7 @@ impl AgentConfig {
             mode: PermissionMode::default(),
             max_steps: DEFAULT_MAX_STEPS,
             llm_retries: DEFAULT_LLM_RETRIES,
+            retry_delay_ms: DEFAULT_RETRY_DELAY_MS,
             pricing: Pricing::default(),
             prune_after_turns: DEFAULT_RETAIN_TURNS,
             prune_min_chars: DEFAULT_MIN_OUTPUT_CHARS,
@@ -528,32 +531,10 @@ impl Agent {
                     } => {
                         if error.is_retryable() && attempts < self.config.llm_retries {
                             attempts += 1;
-                            emit(
-                                events,
-                                AgentEvent::Notice(format!(
-                                    "LLM error ({error}); retrying ({}/{})",
-                                    attempts, self.config.llm_retries
-                                )),
-                            )
-                            .await?;
-                            // Rate limits get the server-suggested wait (or a
-                            // longer floor) so rapid retries stop tripping 429.
-                            let wait = if error.retry_after().is_some() || {
-                                let message = error.to_string().to_ascii_lowercase();
-                                message.contains("429") || message.contains("too many requests")
-                            } {
-                                error
-                                    .retry_after()
-                                    .unwrap_or(Duration::from_millis(RETRY_RATE_LIMIT_DELAY_MS))
-                            } else {
-                                Duration::ZERO
-                            };
-                            let result = if wait.is_zero() {
-                                retry_backoff(attempts - 1, commands, queued).await?
-                            } else {
-                                retry_delay(wait, commands, queued).await?
-                            };
-                            match result {
+                            // All LLM errors wait out a fixed quiet window and
+                            // reconnect silently: no notice, no spinner noise —
+                            // the retry just happens in the background.
+                            match retry_delay(Duration::from_millis(self.config.retry_delay_ms), commands, queued).await? {
                                 RetryWait::Elapsed => {}
                                 RetryWait::Cancel => {
                                     emit(events, AgentEvent::TurnDone).await?;
@@ -2581,6 +2562,8 @@ mod tests {
     ) {
         let mut config = AgentConfig::new(dir.path());
         config.mode = mode;
+        // Keep the silent retry window short so tests do not wait it out.
+        config.retry_delay_ms = 50;
         let agent = Agent::new(provider, config).unwrap();
         let (commands, command_rx) = mpsc::channel(8);
         let (event_tx, events) = mpsc::channel(32);

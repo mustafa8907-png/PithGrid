@@ -18,7 +18,7 @@ pub mod skills;
 pub mod subagent;
 pub mod tools;
 
-pub use agent::{Agent, AgentConfig, AgentError, Pricing, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS};
+pub use agent::{Agent, AgentConfig, AgentError, Pricing, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS};
 pub use context_pruner::ContextPruner;
 pub use event::{AgentEvent, CostUpdate, UserCommand};
 pub use permissions::{Decision, PermissionMode};

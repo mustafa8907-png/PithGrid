@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use pithgrid_core::{
     Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing, RepoMap,
     Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider, UserCommand,
-    DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
+    DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
@@ -123,6 +123,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     config.mode = options.mode;
     config.max_steps = env_usize("PITHGRID_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
     config.llm_retries = env_usize("PITHGRID_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
+    config.retry_delay_ms = env_u64("PITHGRID_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY_MS)?;
     config.prune_after_turns =
         env_usize("PITHGRID_PRUNE_AFTER_TURNS", config.prune_after_turns)?.max(1);
     config.prune_min_chars = env_usize("PITHGRID_PRUNE_MIN_CHARS", config.prune_min_chars)?;
@@ -825,6 +826,16 @@ fn print_help() {
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );
+}
+
+fn env_u64(name: &str, default: u64) -> Result<u64, String> {
+    let Some(value) = env::var(name).ok() else {
+        return Ok(default);
+    };
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("{name} must be a non-negative integer"))
 }
 
 fn env_usize(name: &str, default: usize) -> Result<usize, String> {
