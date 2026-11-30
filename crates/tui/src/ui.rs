@@ -990,7 +990,7 @@ fn approval_panel_height(request: &crate::app::ApprovalRequest, app: &App) -> u1
         return 4;
     }
     let preview = approval_preview(request);
-    preview.len().clamp(1, 4) as u16 + 3
+    preview.len().clamp(1, 2) as u16 + 6
 }
 
 /// Inline approval panel shown directly above the composer. It deliberately
@@ -1050,7 +1050,7 @@ fn render_approval_inline(
     }
 
     let preview = approval_preview(request);
-    let preview_height = area.height.saturating_sub(3) as usize;
+    let preview_height = area.height.saturating_sub(6) as usize;
     for (index, line) in preview.iter().take(preview_height).enumerate() {
         let style = if line.starts_with('+') {
             Style::default().fg(ACCENT)
@@ -1068,35 +1068,33 @@ fn render_approval_inline(
         );
     }
 
-    let options_y = area.y + area.height.saturating_sub(2);
+    let options_y = area.y + area.height.saturating_sub(5);
     let labels = if area.width < 62 {
         APPROVAL_CHOICES_COMPACT
     } else {
         APPROVAL_CHOICES
     };
-    let mut x = area.x;
     for (index, label) in labels.iter().enumerate() {
-        let text = format!(" {label} ");
-        let width = text.width() as u16;
-        if x + width > area.right() {
+        let y = options_y + index as u16;
+        if y >= area.bottom() {
             break;
         }
         let selected = index == app.approval_selected;
+        let marker = if selected { "> " } else { "  " };
+        let text = format!("{marker}{label}");
         let style = if selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(YELLOW)
+                .fg(YELLOW)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(TEXT)
         };
-        let rect = Rect { x, y: options_y, width, height: 1 };
+        let rect = Rect { x: area.x, y, width: area.width, height: 1 };
         frame.render_widget(Paragraph::new(text).style(style), rect);
         app.click_targets.push(ClickTarget {
             rect,
             action: ClickAction::Approval { choice: index },
         });
-        x += width + 1;
     }
 
     let hint = "↑/↓ select · Enter confirm · Y allow · A session · N deny · D reason";
